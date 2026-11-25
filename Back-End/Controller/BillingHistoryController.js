@@ -15,7 +15,7 @@ const fs = require("fs");
 const FormData = require("form-data");
 
 const MAX_LIMIT = 100;
-const DEFAULT_LIMIT = 20;
+const DEFAULT_LIMIT = 10;
 
 const buildOrderOrigin = async (actionBooking, customerId = null) => {
   try {
@@ -1193,15 +1193,77 @@ exports.getAllBillingHistory = AsyncErrorHandler(async (req, res) => {
     sortOrder,
     filters,
     populate,
+    reportType,
   } = req.query;
 
-  const pagination = buildPagination(req.query);
+  const page = parseInt(req.query.page, 10) || 1;
+  const limit = parseInt(req.query.limit, 10) || 10;
+  const skip = (page - 1) * limit;
 
   const filter = {};
+  const normalizedReportType =
+    typeof reportType === "string" ? reportType.trim().toLowerCase() : "";
 
-  if (status) {
-    filter.status = Array.isArray(status) ? { $in: status } : status;
+  // Safe date parse: startDate → 00:00:00, endDate → 23:59:59.999
+  const parseDate = (value, isEndOfDay = false) => {
+    if (!value) return null;
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return null;
+    if (isEndOfDay && !String(value).includes("T")) {
+      d.setHours(23, 59, 59, 999);
+    }
+    return d;
+  };
+
+  // ============================================================
+  // REPORT TYPE PRESETS
+  // Explicit date range ALWAYS wins over presets.
+  // ============================================================
+  const now = new Date();
+  let hasExplicitDateRange = false;
+
+  if (normalizedReportType) {
+    if (normalizedReportType === "daily report") {
+      const parsedStart = parseDate(startDate, false);
+      const parsedEnd = parseDate(endDate, true);
+
+      if (parsedStart || parsedEnd) {
+        hasExplicitDateRange = true;
+        filter["paymentDetails.processedAt"] = {};
+        if (parsedStart) filter["paymentDetails.processedAt"].$gte = parsedStart;
+        if (parsedEnd) filter["paymentDetails.processedAt"].$lte = parsedEnd;
+      } else {
+        const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+        const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+        filter["paymentDetails.processedAt"] = { $gte: start, $lte: end };
+      }
+    } else if (normalizedReportType === "monthly revenue") {
+      filter.status = { $in: ["completed", "fully_paid"] };
+
+      const parsedStart = parseDate(startDate, false);
+      const parsedEnd = parseDate(endDate, true);
+
+      if (parsedStart || parsedEnd) {
+        hasExplicitDateRange = true;
+        filter["paymentDetails.processedAt"] = {};
+        if (parsedStart) filter["paymentDetails.processedAt"].$gte = parsedStart;
+        if (parsedEnd) filter["paymentDetails.processedAt"].$lte = parsedEnd;
+      } else {
+        const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+        const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+        filter["paymentDetails.processedAt"] = { $gte: startOfMonth, $lte: endOfMonth };
+      }
+    } else if (normalizedReportType === "booking report") {
+      filter["bookings.0"] = { $exists: true };
+    } else if (normalizedReportType === "payment report") {
+      filter["paymentDetails.paymentAmount"] = { $gt: 0 };
+    }
   }
+
+  // ============================================================
+  // STANDARD FILTERS
+  // ============================================================
+  if (status) filter.status = Array.isArray(status) ? { $in: status } : status;
   if (customerId) filter.customerId = customerId;
   if (transactionId) filter.transactionId = { $regex: transactionId, $options: "i" };
   if (userRole) filter["processedBy.userRole"] = userRole;
@@ -1210,15 +1272,12 @@ exports.getAllBillingHistory = AsyncErrorHandler(async (req, res) => {
   if (paymentMethod) filter["paymentDetails.method"] = paymentMethod;
   if (paymentType) filter["paymentDetails.paymentType"] = paymentType;
   if (paymentStatus) filter["paymentDetails.status"] = paymentStatus;
-  if (referenceNo) {
-    filter["paymentDetails.referenceNo"] = { $regex: referenceNo, $options: "i" };
-  }
+
+  if (referenceNo) filter["paymentDetails.referenceNo"] = { $regex: referenceNo, $options: "i" };
   if (selectedAccommodation) {
-    filter["paymentDetails.selectedAccommodation"] = {
-      $regex: selectedAccommodation,
-      $options: "i",
-    };
+    filter["paymentDetails.selectedAccommodation"] = { $regex: selectedAccommodation, $options: "i" };
   }
+
   if (selectedAccommodationName) {
     filter["paymentDetails.selectedAccommodationDetails.accommodationName"] = {
       $regex: selectedAccommodationName,
@@ -1227,15 +1286,13 @@ exports.getAllBillingHistory = AsyncErrorHandler(async (req, res) => {
   }
 
   if (minAmount || maxAmount) {
-    filter["paymentDetails.paymentAmount"] = {};
+    filter["paymentDetails.paymentAmount"] = filter["paymentDetails.paymentAmount"] || {};
     if (minAmount) filter["paymentDetails.paymentAmount"].$gte = Number(minAmount);
     if (maxAmount) filter["paymentDetails.paymentAmount"].$lte = Number(maxAmount);
   }
 
   if (minRemainingBalance) {
-    filter["paymentDetails.remainingBalance"] = {
-      $gte: Number(minRemainingBalance),
-    };
+    filter["paymentDetails.remainingBalance"] = { $gte: Number(minRemainingBalance) };
   }
   if (hasRemainingBalance === "true") {
     filter["paymentDetails.remainingBalance"] = { $gt: 0 };
@@ -1243,107 +1300,74 @@ exports.getAllBillingHistory = AsyncErrorHandler(async (req, res) => {
     filter["paymentDetails.remainingBalance"] = { $lte: 0 };
   }
 
-  if (startDate || endDate) {
-    filter["paymentDetails.processedAt"] = {};
-    if (startDate) {
-      filter["paymentDetails.processedAt"].$gte = new Date(startDate);
-    }
-    if (endDate) {
-      const endOfDay = new Date(endDate);
-      endOfDay.setHours(23, 59, 59, 999);
-      filter["paymentDetails.processedAt"].$lte = endOfDay;
+  // STANDARD DATE FILTERS (only when preset didn't already set explicit range)
+  if (!hasExplicitDateRange && (startDate || endDate)) {
+    const parsedStart = parseDate(startDate, false);
+    const parsedEnd = parseDate(endDate, true);
+
+    if (parsedStart || parsedEnd) {
+      filter["paymentDetails.processedAt"] = filter["paymentDetails.processedAt"] || {};
+      if (parsedStart) filter["paymentDetails.processedAt"].$gte = parsedStart;
+      if (parsedEnd) filter["paymentDetails.processedAt"].$lte = parsedEnd;
     }
   }
 
+  // ============================================================
+  // BOOKING SUB-DOCUMENT FILTERS
+  // ============================================================
   const bookingMatch = {};
-
-  if (bookingType) bookingMatch.type = bookingType;
+  if (bookingType) bookingMatch.bookingItemModel = bookingType;
   if (bookingStatus) {
-    bookingMatch.status = Array.isArray(bookingStatus)
-      ? { $in: bookingStatus }
-      : bookingStatus;
+    bookingMatch.status = Array.isArray(bookingStatus) ? { $in: bookingStatus } : bookingStatus;
   }
-  if (orderNumber) {
-    bookingMatch.orderNumber = { $regex: orderNumber, $options: "i" };
-  }
+  if (orderNumber) bookingMatch.orderNumber = { $regex: orderNumber, $options: "i" };
   if (orderStatus) bookingMatch.orderStatus = orderStatus;
-  if (bookingNumber) {
-    bookingMatch.bookingNumber = { $regex: bookingNumber, $options: "i" };
-  }
+  if (bookingNumber) bookingMatch.bookingNumber = { $regex: bookingNumber, $options: "i" };
   if (bookingItemId) bookingMatch.bookingItemId = bookingItemId;
   if (bookingItemModel) bookingMatch.bookingItemModel = bookingItemModel;
   if (accommodationId) bookingMatch.accommodationId = accommodationId;
   if (rentalId) bookingMatch.rentalId = rentalId;
   if (serviceId) bookingMatch.serviceId = serviceId;
   if (isCompleted !== undefined) bookingMatch.isCompleted = isCompleted === "true";
-  if (itemName) {
-    bookingMatch.itemName = { $regex: itemName, $options: "i" };
-  }
-  if (bookingPaymentStatus) {
-    bookingMatch.paymentStatus = bookingPaymentStatus;
-  }
+  if (itemName) bookingMatch.itemName = { $regex: itemName, $options: "i" };
+  if (bookingPaymentStatus) bookingMatch.paymentStatus = bookingPaymentStatus;
 
-  if (deliveryStatus) {
-    bookingMatch["delivery.status"] = deliveryStatus;
-  }
-  if (roomNumber) {
-    bookingMatch["delivery.roomNumber"] = { $regex: roomNumber, $options: "i" };
-  }
+  if (deliveryStatus) bookingMatch["delivery.status"] = deliveryStatus;
+  if (roomNumber) bookingMatch["delivery.roomNumber"] = { $regex: roomNumber, $options: "i" };
 
-  if (originAccommodationId) {
-    bookingMatch["origin.accommodationId"] = originAccommodationId;
-  }
+  if (originAccommodationId) bookingMatch["origin.accommodationId"] = originAccommodationId;
   if (originBookingNumber) {
-    bookingMatch["origin.bookingNumber"] = {
-      $regex: originBookingNumber,
-      $options: "i",
-    };
+    bookingMatch["origin.bookingNumber"] = { $regex: originBookingNumber, $options: "i" };
   }
-  if (originAccommodationType) {
-    bookingMatch["origin.accommodationType"] = originAccommodationType;
-  }
+  if (originAccommodationType) bookingMatch["origin.accommodationType"] = originAccommodationType;
 
   if (Object.keys(bookingMatch).length > 0) {
     filter.bookings = { $elemMatch: bookingMatch };
   }
 
-  if (isRefunded === "true") {
-    filter["refund.isRefunded"] = true;
-  } else if (isRefunded === "false") {
-    filter["refund.isRefunded"] = { $ne: true };
-  }
+  if (isRefunded === "true") filter["refund.isRefunded"] = true;
+  else if (isRefunded === "false") filter["refund.isRefunded"] = { $ne: true };
 
   if (filters) {
     try {
       const parsed = typeof filters === "string" ? JSON.parse(filters) : filters;
       Object.assign(filter, parsed);
     } catch (err) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid JSON in 'filters' query param",
-        error: err.message,
-      });
+      return res.status(400).json({ success: false, message: "Invalid JSON in filters" });
     }
   }
 
+  // ============================================================
+  // SEARCH
+  // ============================================================
   if (search && search.trim() !== "") {
     const regex = { $regex: search, $options: "i" };
     const searchConditions = [
       { transactionId: regex },
       { "paymentDetails.referenceNo": regex },
-      { "bookings.orderNumber": regex },
       { "bookings.bookingNumber": regex },
-      { "bookings.bookingItemId": regex },
       { "bookings.itemName": regex },
-      { "bookings.customer.name": regex },
-      { "bookings.origin.accommodationName": regex },
-      { "bookings.origin.bookingNumber": regex },
-      { "paymentDetails.selectedAccommodation": regex },
-      {
-        "paymentDetails.selectedAccommodationDetails.accommodationName": regex,
-      },
       { "processedBy.userName": regex },
-      { "processedBy.userEmail": regex },
     ];
 
     if (filter.$or) {
@@ -1353,110 +1377,183 @@ exports.getAllBillingHistory = AsyncErrorHandler(async (req, res) => {
     filter.$or = searchConditions;
   }
 
-  const sortableFields = {
-    processedAt: "paymentDetails.processedAt",
-    createdAt: "createdAt",
-    updatedAt: "updatedAt",
-    amount: "paymentDetails.paymentAmount",
-    totalAmount: "paymentDetails.totalAmount",
-    remainingBalance: "paymentDetails.remainingBalance",
-    status: "status",
-  };
-
-  const sortField = sortableFields[sortBy] || "paymentDetails.processedAt";
+  // ============================================================
+  // AGGREGATION
+  // ============================================================
+  const sortField = sortBy
+    ? sortBy === "amount"
+      ? "paymentDetails.paymentAmount"
+      : sortBy
+    : "paymentDetails.processedAt";
   const sortDir = sortOrder === "asc" ? 1 : -1;
-  const sort = { [sortField]: sortDir };
-
-  console.log("🔍 GET BILLING HISTORY FILTER:", JSON.stringify(filter, null, 2));
-  console.log("🔍 SORT:", sort);
 
   const pipeline = [
     { $match: filter },
-    { $sort: sort },
-
     {
-      $lookup: {
-        from: "customers",
-        localField: "customerId",
-        foreignField: "_id",
-        as: "customerDetails",
-      },
-    },
-    { $unwind: { path: "$customerDetails", preserveNullAndEmptyArrays: true } },
-
-    {
-      $lookup: {
-        from: "userloginschemas",
-        localField: "processedBy.userId",
-        foreignField: "_id",
-        as: "processedByUser",
-      },
-    },
-    { $unwind: { path: "$processedByUser", preserveNullAndEmptyArrays: true } },
-
-    {
-      $addFields: {
-        processedByName: "$processedByUser.name",
-        processedByEmail: "$processedByUser.email",
-        customer: {
-          _id: "$customerDetails._id",
-          first_name: "$customerDetails.first_name",
-          last_name: "$customerDetails.last_name",
-          middle_name: "$customerDetails.middle_name",
-          suffix: "$customerDetails.suffix",
-          email: "$customerDetails.email",
-          gender: "$customerDetails.gender",
-          avatar: "$customerDetails.avatar",
-          full_name: {
-            $concat: [
-              { $ifNull: ["$customerDetails.first_name", ""] },
-              " ",
-              { $ifNull: ["$customerDetails.last_name", ""] },
-            ],
-          },
-        },
-        totalItems: { $size: "$bookings" },
-        isPartialPayment: { $eq: ["$paymentDetails.paymentType", "partial"] },
-        isFullPayment: { $eq: ["$paymentDetails.paymentType", "full"] },
-
-        totalBookingAmount: {
-          $sum: {
-            $map: {
-              input: "$bookings",
-              as: "b",
-              in: { $ifNull: ["$$b.amount", 0] },
-            },
-          },
-        },
-        bookingCount: { $size: { $ifNull: ["$bookings", []] } },
-        bookingsWithBalance: {
-          $size: {
-            $filter: {
-              input: { $ifNull: ["$bookings", []] },
-              as: "b",
-              cond: {
-                $gt: [{ $ifNull: ["$$b.remainingBalance", 0] }, 0],
+      $facet: {
+        summary: [
+          {
+            $group: {
+              _id: null,
+              totalRevenue: { $sum: "$paymentDetails.paymentAmount" },
+              totalDue: { $sum: "$paymentDetails.remainingBalance" },
+              totalTransactions: { $sum: 1 },
+              totalBookings: { $sum: { $size: { $ifNull: ["$bookings", []] } } },
+              totalPartialPayments: {
+                $sum: { $cond: [{ $eq: ["$paymentDetails.paymentType", "partial"] }, 1, 0] },
+              },
+              totalFullPayments: {
+                $sum: { $cond: [{ $eq: ["$paymentDetails.paymentType", "full"] }, 1, 0] },
               },
             },
           },
-        },
+        ],
+        dailyTrend: [
+          {
+            $group: {
+              _id: {
+                $dateToString: {
+                  format: "%Y-%m-%d",
+                  date: "$paymentDetails.processedAt",
+                },
+              },
+              totalAmount: { $sum: "$paymentDetails.paymentAmount" },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { _id: 1 } },
+        ],
+        paymentTypeBreakdown: [
+          {
+            $group: {
+              _id: { $ifNull: ["$paymentDetails.paymentType", "Other"] },
+              totalAmount: { $sum: "$paymentDetails.paymentAmount" },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { totalAmount: -1 } },
+        ],
+        // ✅ NEW: category breakdown — matches resolveSource() on frontend
+        categoryBreakdown: [
+          { $unwind: { path: "$bookings", preserveNullAndEmptyArrays: true } },
+          {
+            $addFields: {
+              _category: {
+                $let: {
+                  vars: {
+                    originName: "$bookings.origin.accommodationName",
+                    selectedName:
+                      "$paymentDetails.selectedAccommodationDetails.accommodationName",
+                    itemName: "$bookings.itemName",
+                  },
+                  in: {
+                    $ifNull: [
+                      "$$originName",
+                      {
+                        $ifNull: [
+                          "$$selectedName",
+                          { $ifNull: ["$$itemName", "Uncategorized"] },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+          {
+            $group: {
+              _id: "$_category",
+              totalAmount: { $sum: "$paymentDetails.paymentAmount" },
+              count: { $sum: 1 },
+            },
+          },
+          { $sort: { totalAmount: -1 } },
+          { $limit: 6 },
+        ],
+        rows: [
+          { $sort: { [sortField]: sortDir } },
+          { $skip: skip },
+          { $limit: limit },
+          {
+            $lookup: {
+              from: "customers",
+              localField: "customerId",
+              foreignField: "_id",
+              as: "customerDetails",
+            },
+          },
+          { $unwind: { path: "$customerDetails", preserveNullAndEmptyArrays: true } },
+          {
+            $lookup: {
+              from: "userloginschemas",
+              localField: "processedBy.userId",
+              foreignField: "_id",
+              as: "processedByUser",
+            },
+          },
+          { $unwind: { path: "$processedByUser", preserveNullAndEmptyArrays: true } },
+          {
+            $addFields: {
+              processedByName: "$processedByUser.name",
+              customer: {
+                _id: "$customerDetails._id",
+                first_name: "$customerDetails.first_name",
+                last_name: "$customerDetails.last_name",
+                full_name: {
+                  $concat: [
+                    { $ifNull: ["$customerDetails.first_name", ""] },
+                    " ",
+                    { $ifNull: ["$customerDetails.last_name", ""] },
+                  ],
+                },
+                email: "$customerDetails.email",
+                avatar: "$customerDetails.avatar",
+              },
+              totalItems: { $size: { $ifNull: ["$bookings", []] } },
+            },
+          },
+        ],
+        totalCount: [{ $count: "count" }],
       },
     },
   ];
 
-  if (populate) {
-    const populateFields = populate.split(",").map((p) => p.trim());
-    console.log("🔍 Requested populate fields:", populateFields);
-  }
+  const aggregateResult = await BillingHistory.aggregate(pipeline);
+  const data = aggregateResult[0] || {};
 
-  const result = await paginatedAggregate(BillingHistory, pipeline, pagination);
+  const rows = data.rows || [];
+  const summary = data.summary[0] || {
+    totalRevenue: 0,
+    totalDue: 0,
+    totalTransactions: 0,
+    totalBookings: 0,
+    totalPartialPayments: 0,
+    totalFullPayments: 0,
+  };
+  const dailyTrend = data.dailyTrend || [];
+  const paymentTypeBreakdown = data.paymentTypeBreakdown || [];
+  const categoryBreakdown = data.categoryBreakdown || [];
+  const totalRecords = data.totalCount[0]?.count || 0;
 
   res.status(200).json({
-    ...paginatedResponse(result),
-    appliedFilters: filter,
-    appliedSort: sort,
+    success: true,
+    data: {
+      summary,
+      dailyTrend,
+      paymentTypeBreakdown,
+      categoryBreakdown,
+      rows,
+      pagination: {
+        page,
+        limit,
+        totalRecords,
+        totalPages: Math.ceil(totalRecords / limit),
+      },
+    },
   });
 });
+
 
 // ==================== GET BY ID ====================
 

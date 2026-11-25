@@ -341,11 +341,6 @@ function getStatusAction(status) {
     }
 }
 
-// ======================
-// METHOD: Itakda ang status update
-// ======================
-// Gamitin ito sa controller bago mag .save():
-//   order.setStatusUpdate("processing");
 OrderSchema.methods.setStatusUpdate = function (newStatus) {
     this.status = newStatus;
     return this;

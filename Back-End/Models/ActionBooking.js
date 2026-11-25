@@ -1,5 +1,4 @@
 const mongoose = require("mongoose");
-const accommodation = require("../Models/accommodationSchema");
 
 // ==================== STATUS TRACKING SUB-SCHEMA ====================
 const StatusTrackingSchema = new mongoose.Schema(
@@ -83,6 +82,24 @@ const ActionBookingSchema = new mongoose.Schema({
     type: Number,
     default: 0,
   },
+
+  // ============================================================
+  // ✅ BAGONG FIELDS: Total Adult & Total Child
+  //    - totalAdult: bilang ng mga adult guests
+  //    - totalChild: bilang ng mga bata (child guests)
+  // ============================================================
+  totalAdult: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
+  totalChild: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
   bookingItemModel: {
     type: String,
     required: true,
@@ -219,6 +236,25 @@ const autoSetCheckInOutTime = (doc, newStatus, prevStatus = null) => {
   }
 };
 
+// ==================== ✅ HELPER: Auto-Compute Guest Counts ====================
+
+/**
+ * Awtomatikong kinokompute ang actualNumberGuest base sa totalAdult + totalChild.
+ * Nag-a-update lang kapag may binago sa totalAdult o totalChild.
+ *
+ * @param {Object} doc - ActionBooking document
+ */
+const autoComputeGuestCount = (doc) => {
+  if (doc.isModified("totalAdult") || doc.isModified("totalChild")) {
+    const adult = doc.totalAdult || 0;
+    const child = doc.totalChild || 0;
+    doc.actualNumberGuest = adult + child;
+    console.log(
+      `✅ [ActionBooking] actualNumberGuest set to ${doc.actualNumberGuest} (Adult: ${adult}, Child: ${child}) for ${doc.bookingNumber || "(new)"}`
+    );
+  }
+};
+
 // ==================== PRE-VALIDATE HOOK ====================
 
 ActionBookingSchema.pre("validate", function (next) {
@@ -242,6 +278,21 @@ ActionBookingSchema.pre("validate", function (next) {
     checkInDate.setDate(checkInDate.getDate() + parseInt(this.expected_stay));
     this.checkOut = checkInDate;
   }
+
+  // ============================================================
+  // ✅ VALIDATION: Prevent negative guest counts
+  // ============================================================
+  if ((this.totalAdult || 0) < 0 || (this.totalChild || 0) < 0) {
+    return next(
+      new Error("totalAdult and totalChild must be non-negative")
+    );
+  }
+
+  // ============================================================
+  // ✅ AUTO-COMPUTE: actualNumberGuest = totalAdult + totalChild
+  //    (only if totalAdult/totalChild were explicitly provided/modified)
+  // ============================================================
+  autoComputeGuestCount(this);
 
   next();
 });
@@ -440,6 +491,27 @@ ActionBookingSchema.pre("findOneAndUpdate", async function (next) {
   try {
     const update = this.getUpdate();
     const query = this.getQuery();
+
+    // ============================================================
+    // ✅ AUTO-COMPUTE actualNumberGuest kapag totalAdult/totalChild
+    //    ang binago via findOneAndUpdate
+    // ============================================================
+    const updatedAdult =
+      update.totalAdult ?? update.$set?.totalAdult ?? null;
+    const updatedChild =
+      update.totalChild ?? update.$set?.totalChild ?? null;
+
+    if (updatedAdult !== null || updatedChild !== null) {
+      const guestDoc = await this.model
+        .findOne(query)
+        .select("totalAdult totalChild");
+
+      const finalAdult = updatedAdult ?? guestDoc?.totalAdult ?? 0;
+      const finalChild = updatedChild ?? guestDoc?.totalChild ?? 0;
+
+      if (!update.$set) update.$set = {};
+      update.$set.actualNumberGuest = finalAdult + finalChild;
+    }
 
     // ✅ AUTO-TRACK — kapag may update sa status
     const newStatus = update.status || update.$set?.status;
@@ -664,6 +736,54 @@ ActionBookingSchema.statics.updateStatusWithTracking = async function (
     return booking;
   } catch (error) {
     console.error("❌ [updateStatusWithTracking] Error:", error);
+    throw error;
+  }
+};
+
+// ==================== STATIC METHOD: Set Guest Counts ====================
+
+/**
+ * Convenience method para i-set ang totalAdult at totalChild,
+ * at awtomatikong i-update ang actualNumberGuest.
+ *
+ * @param {String|ObjectId} bookingId - ID ng booking
+ * @param {Number} totalAdult - Bilang ng adult guests
+ * @param {Number} totalChild - Bilang ng child guests
+ * @returns {Object} Updated booking document
+ */
+ActionBookingSchema.statics.setGuestCounts = async function (
+  bookingId,
+  totalAdult,
+  totalChild
+) {
+  try {
+    if (totalAdult < 0 || totalChild < 0) {
+      throw new Error("totalAdult and totalChild must be non-negative");
+    }
+
+    const booking = await this.findByIdAndUpdate(
+      bookingId,
+      {
+        $set: {
+          totalAdult,
+          totalChild,
+          actualNumberGuest: totalAdult + totalChild,
+        },
+      },
+      { new: true, runValidators: true }
+    );
+
+    if (!booking) {
+      throw new Error("Booking not found");
+    }
+
+    console.log(
+      `✅ [setGuestCounts] Booking ${booking.bookingNumber} updated — Adult: ${totalAdult}, Child: ${totalChild}, Total: ${totalAdult + totalChild}`
+    );
+
+    return booking;
+  } catch (error) {
+    console.error("❌ [setGuestCounts] Error:", error);
     throw error;
   }
 };

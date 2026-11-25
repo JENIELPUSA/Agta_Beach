@@ -69,79 +69,38 @@ const computeTotalPrice = (unitPrice, expectedStay, bookingItemModel) => {
   return unitPrice;
 };
 
-exports.getMyBilling = AsyncErrorHandler(async (req, res) => {
+exports.getMyBilling = AsyncErrorHandler(async (req, res, next) => {
   const userId = req.user?._id;
   const role = req.user?.role;
 
-  // =========================
-  // ✅ EXCLUDE isDone === true (finished bookings/orders)
-  // =========================
-  const bookingMatch = {
-    status: "Confirmed",
-    isDone: { $ne: true }, // ✅ skip finished bookings
-  };
-
-  const orderMatch = {
-    status: "completed",
-    "payment.status": { $ne: "paid" },
-    isDone: { $ne: true }, // ✅ skip finished orders (if Order schema has isDone)
-  };
-
-  // =========================
-  // ROLE-BASED FILTERING
-  // =========================
-  const nonCustomerRoles = [
-    "admin",
-    "receptionist",
-    "staff",
-    "manager",
-    "superadmin",
-  ];
-
-  if (role && nonCustomerRoles.includes(role)) {
-    console.log(
-      `🔍 ${role} - Fetching ALL confirmed bookings and orders (no user filter)`
-    );
-  } else if (userId) {
-    bookingMatch.customerId = new mongoose.Types.ObjectId(userId);
-    orderMatch.userId = new mongoose.Types.ObjectId(userId);
-    console.log("🔍 Customer - Filtering by user ID:", userId);
-  } else {
-    console.log("⚠️ No user ID found - returning empty data");
-    return res.status(200).json({
-      success: true,
-      summary: {
-        bookingTotal: 0,
-        orderTotal: 0,
-        grandTotal: 0,
-        totalBookings: 0,
-        totalOrders: 0,
-      },
-      statusSummary: {
-        booking: {},
-        order: {},
-      },
-      totalItems: 0,
-      data: [],
-    });
+  if (!userId) {
+    return res.status(200).json({ success: true, data: [], summary: {} });
   }
 
-  const rawBookingCount = await ActionBooking.countDocuments({
-    status: "Confirmed",
-    isDone: { $ne: true },
-  });
+  const userObj = new mongoose.Types.ObjectId(userId);
+  const isAdmin = ["admin", "receptionist", "staff", "manager"].includes(role);
+  const userFilter = isAdmin ? {} : { customerId: userObj };
 
-  const rawOrderCount = await Order.countDocuments({
-    status: "completed",
-    "payment.status": { $ne: "paid" },
-    isDone: { $ne: true },
-  });
-
-
+  // =========================
+  // AGGREGATE BOOKINGS - FULL PIPELINE
+  // =========================
   const bookings = await ActionBooking.aggregate([
-    { $match: bookingMatch },
+    // 1. Base match
+    { $match: { status: "Confirmed", isDone: { $ne: true }, ...userFilter } },
 
-    // LOOKUP Accommodation
+    // 2. Exclude via billing history lookup
+    {
+      $lookup: {
+        from: "billinghistories",
+        localField: "bookingNumber",
+        foreignField: "bookings.bookingNumber",
+        as: "billingCheck",
+      },
+    },
+    // ✅ EXCLUDE any na may existing billing history
+    { $match: { billingCheck: { $size: 0 } } },
+
+    // 3. Populate item details
     {
       $lookup: {
         from: "accommodations",
@@ -150,8 +109,6 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res) => {
         as: "accommodationItem",
       },
     },
-
-    // LOOKUP Rental
     {
       $lookup: {
         from: "rentals",
@@ -160,8 +117,6 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res) => {
         as: "rentalItem",
       },
     },
-
-    // LOOKUP Service
     {
       $lookup: {
         from: "services",
@@ -170,8 +125,6 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res) => {
         as: "serviceItem",
       },
     },
-
-    // LOOKUP Activity
     {
       $lookup: {
         from: "activities",
@@ -181,9 +134,7 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res) => {
       },
     },
 
-    // =========================
-    // LOOKUP CUSTOMER DETAILS
-    // =========================
+    // 4. Populate customer
     {
       $lookup: {
         from: "userloginschemas",
@@ -198,24 +149,14 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res) => {
           $cond: {
             if: { $gt: [{ $size: "$customerArray" }, 0] },
             then: { $arrayElemAt: ["$customerArray", 0] },
-            else: {
-              _id: null,
-              name: "Guest User",
-              email: "guest@example.com",
-              avatar: null,
-              image: null,
-            },
+            else: { name: "Guest User", email: "guest@example.com" },
           },
         },
       },
     },
-    {
-      $project: {
-        customerArray: 0,
-      },
-    },
+    { $project: { customerArray: 0 } },
 
-    // LOOKUP Approver Details
+    // 5. Populate approver
     {
       $lookup: {
         from: "userloginschemas",
@@ -230,678 +171,143 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res) => {
           $cond: {
             if: { $gt: [{ $size: "$approverArray" }, 0] },
             then: { $arrayElemAt: ["$approverArray", 0] },
-            else: {
-              _id: null,
-              name: "N/A",
-              email: "N/A",
-            },
+            else: { name: "N/A", email: "N/A" },
           },
         },
       },
     },
-    {
-      $project: {
-        approverArray: 0,
-      },
-    },
+    { $project: { approverArray: 0 } },
 
-    // =========================
-    // LOOKUP PARTIAL PAYMENTS ONLY
-    // =========================
-    {
-      $lookup: {
-        from: "billinghistories",
-        let: {
-          bookingNumber: "$bookingNumber",
-          bookingId: "$_id",
-          itemId: "$bookingItemId",
-        },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $and: [
-                  {
-                    $or: [
-                      { $in: ["$$bookingNumber", "$bookings.bookingNumber"] },
-                      {
-                        $eq: ["$bookings.bookingNumber", "$$bookingNumber"],
-                      },
-                      { $eq: ["$bookings._id", "$$bookingId"] },
-                      { $eq: ["$bookings.bookingItemId", "$$itemId"] },
-                      { $in: ["$$bookingNumber", "$bookings.referenceNo"] },
-                      { $eq: ["$bookings.referenceNo", "$$bookingNumber"] },
-                    ],
-                  },
-                  {
-                    $or: [
-                      { $eq: ["$status", "partial"] },
-                      {
-                        $eq: [
-                          "$paymentDetails.paymentType",
-                          "partial",
-                        ],
-                      },
-                    ],
-                  },
-                ],
-              },
-            },
-          },
-          {
-            $addFields: {
-              matchingBooking: {
-                $arrayElemAt: [
-                  {
-                    $filter: {
-                      input: "$bookings",
-                      as: "b",
-                      cond: {
-                        $or: [
-                          { $eq: ["$$b.bookingNumber", "$$bookingNumber"] },
-                          { $eq: ["$$b._id", "$$bookingId"] },
-                          { $eq: ["$$b.bookingItemId", "$$itemId"] },
-                          { $eq: ["$$b.referenceNo", "$$bookingNumber"] },
-                        ],
-                      },
-                    },
-                  },
-                  0,
-                ],
-              },
-            },
-          },
-          {
-            $match: {
-              matchingBooking: { $ne: null },
-            },
-          },
-          {
-            $sort: { createdAt: -1 },
-          },
-          {
-            $limit: 1,
-          },
-          {
-            $project: {
-              _id: 0,
-              transactionId: 1,
-              status: 1,
-              paymentDetails: 1,
-              "matchingBooking.paymentStatus": 1,
-              "matchingBooking.paymentAmount": 1,
-              "matchingBooking.remainingBalance": 1,
-              "matchingBooking.amount": 1,
-              createdAt: 1,
-            },
-          },
-        ],
-        as: "partialBilling",
-      },
-    },
-
-    // =========================
-    // LOOKUP ALL BILLING
-    // =========================
-    {
-      $lookup: {
-        from: "billinghistories",
-        let: {
-          bookingNumber: "$bookingNumber",
-          bookingId: "$_id",
-          itemId: "$bookingItemId",
-        },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $or: [
-                  { $in: ["$$bookingNumber", "$bookings.bookingNumber"] },
-                  { $eq: ["$bookings.bookingNumber", "$$bookingNumber"] },
-                  { $eq: ["$bookings._id", "$$bookingId"] },
-                  { $eq: ["$bookings.bookingItemId", "$$itemId"] },
-                  { $in: ["$$bookingNumber", "$bookings.referenceNo"] },
-                  { $eq: ["$bookings.referenceNo", "$$bookingNumber"] },
-                ],
-              },
-            },
-          },
-          {
-            $addFields: {
-              matchingBooking: {
-                $arrayElemAt: [
-                  {
-                    $filter: {
-                      input: "$bookings",
-                      as: "b",
-                      cond: {
-                        $or: [
-                          { $eq: ["$$b.bookingNumber", "$$bookingNumber"] },
-                          { $eq: ["$$b._id", "$$bookingId"] },
-                          { $eq: ["$$b.bookingItemId", "$$itemId"] },
-                          { $eq: ["$$b.referenceNo", "$$bookingNumber"] },
-                        ],
-                      },
-                    },
-                  },
-                  0,
-                ],
-              },
-            },
-          },
-          {
-            $match: {
-              matchingBooking: { $ne: null },
-            },
-          },
-          {
-            $sort: { createdAt: -1 },
-          },
-          {
-            $project: {
-              _id: 0,
-              status: 1,
-              paymentDetails: 1,
-            },
-          },
-        ],
-        as: "allBilling",
-      },
-    },
-
-    // =========================
-    // ADD COMPUTED FIELDS
-    // =========================
+    // 6. Compute item details
     {
       $addFields: {
         itemDetails: {
           $switch: {
             branches: [
               {
-                case: { $eq: ["$bookingItemModel", "Accommodation"] },
-                then: { $arrayElemAt: ["$accommodationItem", 0] },
+                case: { $eq: ["$bookingItemModel", "Accommodation"] }, then: {
+                  $arrayElemAt: ["$accommodationItem", 0]
+                }
               },
-              {
-                case: { $eq: ["$bookingItemModel", "Service"] },
-                then: { $arrayElemAt: ["$serviceItem", 0] },
-              },
-              {
-                case: { $eq: ["$bookingItemModel", "Activity"] },
-                then: { $arrayElemAt: ["$activityItem", 0] },
-              },
-              {
-                case: { $eq: ["$bookingItemModel", "Rental"] },
-                then: { $arrayElemAt: ["$rentalItem", 0] },
-              },
+              { case: { $eq: ["$bookingItemModel", "Rental"] }, then: { $arrayElemAt: ["$rentalItem", 0] } },
+              { case: { $eq: ["$bookingItemModel", "Service"] }, then: { $arrayElemAt: ["$serviceItem", 0] } },
+              { case: { $eq: ["$bookingItemModel", "Activity"] }, then: { $arrayElemAt: ["$activityItem", 0] } },
             ],
             default: null,
           },
         },
-
-        itemPrice: {
-          $switch: {
-            branches: [
-              {
-                case: { $eq: ["$bookingItemModel", "Accommodation"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$accommodationItem" }, 0] },
-                    then: {
-                      $arrayElemAt: ["$accommodationItem.pricePerDay", 0],
-                    },
-                    else: 0,
-                  },
-                },
-              },
-              {
-                case: { $eq: ["$bookingItemModel", "Rental"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$rentalItem" }, 0] },
-                    then: { $arrayElemAt: ["$rentalItem.price", 0] },
-                    else: 0,
-                  },
-                },
-              },
-              {
-                case: { $eq: ["$bookingItemModel", "Service"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$serviceItem" }, 0] },
-                    then: { $arrayElemAt: ["$serviceItem.price", 0] },
-                    else: 0,
-                  },
-                },
-              },
-              {
-                case: { $eq: ["$bookingItemModel", "Activity"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$activityItem" }, 0] },
-                    then: { $arrayElemAt: ["$activityItem.price", 0] },
-                    else: 0,
-                  },
-                },
-              },
-            ],
-            default: 0,
-          },
-        },
-
         itemName: {
           $switch: {
             branches: [
               {
-                case: { $eq: ["$bookingItemModel", "Accommodation"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$accommodationItem" }, 0] },
-                    then: { $arrayElemAt: ["$accommodationItem.name", 0] },
-                    else: "Unknown",
-                  },
-                },
+                case: { $eq: ["$bookingItemModel", "Accommodation"] }, then: {
+                  $cond: [{
+                    $gt: [{
+                      $size:
+                        "$accommodationItem"
+                    }, 0]
+                  }, { $arrayElemAt: ["$accommodationItem.name", 0] }, "Unknown"]
+                }
               },
               {
-                case: { $eq: ["$bookingItemModel", "Rental"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$rentalItem" }, 0] },
-                    then: { $arrayElemAt: ["$rentalItem.name", 0] },
-                    else: "Unknown",
-                  },
-                },
+                case: { $eq: ["$bookingItemModel", "Rental"] }, then: {
+                  $cond: [{
+                    $gt: [{ $size: "$rentalItem" }, 0]
+                  }, { $arrayElemAt: ["$rentalItem.name", 0] }, "Unknown"]
+                }
               },
               {
-                case: { $eq: ["$bookingItemModel", "Service"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$serviceItem" }, 0] },
-                    then: { $arrayElemAt: ["$serviceItem.name", 0] },
-                    else: "Unknown",
-                  },
-                },
+                case: { $eq: ["$bookingItemModel", "Service"] }, then: {
+                  $cond: [{
+                    $gt: [{ $size: "$serviceItem" }, 0]
+                  }, { $arrayElemAt: ["$serviceItem.name", 0] }, "Unknown"]
+                }
               },
               {
-                case: { $eq: ["$bookingItemModel", "Activity"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$activityItem" }, 0] },
-                    then: { $arrayElemAt: ["$activityItem.name", 0] },
-                    else: "Unknown",
-                  },
-                },
+                case: { $eq: ["$bookingItemModel", "Activity"] }, then: {
+                  $cond: [{
+                    $gt: [{ $size: "$activityItem" },
+                      0]
+                  }, { $arrayElemAt: ["$activityItem.name", 0] }, "Unknown"]
+                }
               },
             ],
             default: "Unknown",
           },
         },
-
-        itemDescription: {
-          $switch: {
-            branches: [
-              {
-                case: { $eq: ["$bookingItemModel", "Accommodation"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$accommodationItem" }, 0] },
-                    then: {
-                      $arrayElemAt: ["$accommodationItem.description", 0],
-                    },
-                    else: "",
-                  },
-                },
-              },
-              {
-                case: { $eq: ["$bookingItemModel", "Rental"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$rentalItem" }, 0] },
-                    then: { $arrayElemAt: ["$rentalItem.description", 0] },
-                    else: "",
-                  },
-                },
-              },
-              {
-                case: { $eq: ["$bookingItemModel", "Service"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$serviceItem" }, 0] },
-                    then: { $arrayElemAt: ["$serviceItem.description", 0] },
-                    else: "",
-                  },
-                },
-              },
-              {
-                case: { $eq: ["$bookingItemModel", "Activity"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$activityItem" }, 0] },
-                    then: { $arrayElemAt: ["$activityItem.description", 0] },
-                    else: "",
-                  },
-                },
-              },
-            ],
-            default: "",
-          },
-        },
-
         itemImage: {
           $switch: {
             branches: [
               {
-                case: { $eq: ["$bookingItemModel", "Accommodation"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$accommodationItem" }, 0] },
-                    then: { $arrayElemAt: ["$accommodationItem.avatar.url", 0] },
-                    else: null,
-                  },
-                },
+                case: { $eq: ["$bookingItemModel", "Accommodation"] }, then: {
+                  $cond: [{
+                    $gt: [{
+                      $size:
+                        "$accommodationItem"
+                    }, 0]
+                  }, { $arrayElemAt: ["$accommodationItem.avatar.url", 0] }, null]
+                }
               },
               {
-                case: { $eq: ["$bookingItemModel", "Rental"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$rentalItem" }, 0] },
-                    then: { $arrayElemAt: ["$rentalItem.avatar.url", 0] },
-                    else: null,
-                  },
-                },
+                case: { $eq: ["$bookingItemModel", "Rental"] }, then: {
+                  $cond: [{
+                    $gt: [{ $size: "$rentalItem" }, 0]
+                  }, { $arrayElemAt: ["$rentalItem.avatar.url", 0] }, null]
+                }
               },
               {
-                case: { $eq: ["$bookingItemModel", "Service"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$serviceItem" }, 0] },
-                    then: { $arrayElemAt: ["$serviceItem.avatar.url", 0] },
-                    else: null,
-                  },
-                },
+                case: { $eq: ["$bookingItemModel", "Service"] }, then: {
+                  $cond: [{
+                    $gt: [{ $size: "$serviceItem" }, 0]
+                  }, { $arrayElemAt: ["$serviceItem.avatar.url", 0] }, null]
+                }
               },
               {
-                case: { $eq: ["$bookingItemModel", "Activity"] },
-                then: {
-                  $cond: {
-                    if: { $gt: [{ $size: "$activityItem" }, 0] },
-                    then: { $arrayElemAt: ["$activityItem.avatar.url", 0] },
-                    else: null,
-                  },
-                },
+                case: { $eq: ["$bookingItemModel", "Activity"] }, then: {
+                  $cond: [{
+                    $gt: [{ $size: "$activityItem" },
+                      0]
+                  }, { $arrayElemAt: ["$activityItem.avatar.url", 0] }, null]
+                }
               },
             ],
             default: null,
           },
         },
-
         customerName: "$customer.name",
         customerEmail: "$customer.email",
         approverName: "$approver.name",
-
-        accommodationType: {
-          $cond: {
-            if: { $gt: [{ $size: "$accommodationItem" }, 0] },
-            then: { $arrayElemAt: ["$accommodationItem.type", 0] },
-            else: null,
-          },
-        },
-        minCapacity: {
-          $cond: {
-            if: { $gt: [{ $size: "$accommodationItem" }, 0] },
-            then: { $arrayElemAt: ["$accommodationItem.minCapacity", 0] },
-            else: null,
-          },
-        },
-        maxCapacity: {
-          $cond: {
-            if: { $gt: [{ $size: "$accommodationItem" }, 0] },
-            then: { $arrayElemAt: ["$accommodationItem.maxCapacity", 0] },
-            else: null,
-          },
-        },
-        amenities: {
-          $cond: {
-            if: { $gt: [{ $size: "$accommodationItem" }, 0] },
-            then: { $arrayElemAt: ["$accommodationItem.amenities", 0] },
-            else: [],
-          },
-        },
-        rentalUnit: {
-          $cond: {
-            if: { $gt: [{ $size: "$rentalItem" }, 0] },
-            then: { $arrayElemAt: ["$rentalItem.unit", 0] },
-            else: null,
-          },
-        },
-        serviceCategory: {
-          $cond: {
-            if: { $gt: [{ $size: "$serviceItem" }, 0] },
-            then: { $arrayElemAt: ["$serviceItem.category", 0] },
-            else: null,
-          },
-        },
-
-        bookingStatus: "$status",
-        isCompleted: "$isDone",
-
-        latestPartial: { $arrayElemAt: ["$partialBilling", 0] },
-        hasPartial: { $gt: [{ $size: "$partialBilling" }, 0] },
-
-        hasFullyPaid: {
-          $gt: [
-            {
-              $size: {
-                $filter: {
-                  input: "$allBilling",
-                  as: "b",
-                  cond: {
-                    $or: [
-                      { $eq: ["$$b.status", "fully_paid"] },
-                      { $eq: ["$$b.status", "completed"] },
-                      { $eq: ["$$b.paymentDetails.paymentType", "full"] },
-                    ],
-                  },
-                },
-              },
-            },
-            0,
-          ],
-        },
-
-        partialPaymentAmount: {
-          $cond: {
-            if: { $gt: [{ $size: "$partialBilling" }, 0] },
-            then: "$latestPartial.matchingBooking.paymentAmount",
-            else: 0,
-          },
-        },
-
-        partialRemainingBalance: {
-          $cond: {
-            if: { $gt: [{ $size: "$partialBilling" }, 0] },
-            then: "$latestPartial.matchingBooking.remainingBalance",
-            else: null,
-          },
-        },
-
-        partialTransactionId: {
-          $cond: {
-            if: { $gt: [{ $size: "$partialBilling" }, 0] },
-            then: "$latestPartial.transactionId",
-            else: null,
-          },
-        },
-      },
-    },
-
-    // COMPUTE DISPLAY AMOUNT
-    {
-      $addFields: {
-        originalAmount: {
-          $cond: {
-            if: { $gt: ["$totalPrice", 0] },
-            then: "$totalPrice",
-            else: "$itemPrice",
-          },
-        },
-
-        displayAmount: {
-          $cond: {
-            if: {
-              $and: [
-                { $eq: ["$hasPartial", true] },
-                { $gt: ["$partialPaymentAmount", 0] },
-              ],
-            },
-            then: {
-              $subtract: [
-                {
-                  $cond: {
-                    if: { $gt: ["$totalPrice", 0] },
-                    then: "$totalPrice",
-                    else: "$itemPrice",
-                  },
-                },
-                "$partialPaymentAmount",
-              ],
-            },
-            else: {
-              $cond: {
-                if: { $gt: ["$totalPrice", 0] },
-                then: "$totalPrice",
-                else: "$itemPrice",
-              },
-            },
-          },
-        },
-
-        paymentStatus: {
-          $cond: {
-            if: { $eq: ["$hasFullyPaid", true] },
-            then: "fully_paid",
-            else: {
-              $cond: {
-                if: { $eq: ["$hasPartial", true] },
-                then: "partial",
-                else: "pending",
-              },
-            },
-          },
-        },
-
-        paymentStatusText: {
-          $cond: {
-            if: { $eq: ["$hasFullyPaid", true] },
-            then: "Fully Paid",
-            else: {
-              $cond: {
-                if: { $eq: ["$hasPartial", true] },
-                then: "Partially Paid",
-                else: "No Payment Yet",
-              },
-            },
-          },
-        },
-
-        remainingBalance: {
-          $cond: {
-            if: { $eq: ["$hasPartial", true] },
-            then: "$partialRemainingBalance",
-            else: {
-              $cond: {
-                if: { $gt: ["$totalPrice", 0] },
-                then: "$totalPrice",
-                else: "$itemPrice",
-              },
-            },
-          },
-        },
-
-        transactionId: "$partialTransactionId",
-        billingStatus: "$paymentStatus",
-        hasBilling: { $gt: [{ $size: "$allBilling" }, 0] },
-        billingHistoryCount: { $size: "$allBilling" },
-      },
-    },
-
-    // PROJECT FINAL OUTPUT
-    {
-      $project: {
-        _id: 1,
+        status: "$status",
+        createdAt: "$created_at",
         type: { $literal: "Booking" },
         bookingNumber: "$bookingNumber",
-        referenceNo: "$bookingNumber",
-        title: "$bookingItemModel",
-        originalAmount: 1,
-        partialPaymentAmount: 1,
-        amount: { $ifNull: ["$displayAmount", 0] },
-        displayAmount: 1,
-        remainingBalance: 1,
-        status: "$status",
-        bookingStatus: 1,
-        isCompleted: 1,
-        createdAt: "$created_at",
-        checkIn: 1,
-        checkOut: 1,
-        expected_stay: 1,
-
-        unitPrice: 1,
-        isWeekend: 1,
-        totalPrice: 1,
-
-        customer: {
-          _id: "$customer._id",
-          name: "$customer.name",
-          email: "$customer.email",
-          avatar: "$customer.avatar",
-          image: "$customer.image",
-        },
-        customerName: 1,
-        customerEmail: 1,
-        approver: {
-          _id: "$approver._id",
-          name: "$approver.name",
-          email: "$approver.email",
-        },
-        approverName: 1,
-        bookingItemId: 1,
-        bookingItemModel: 1,
-        itemDetails: 1,
-        itemName: 1,
-        itemDescription: 1,
-        itemImage: 1,
-        itemPrice: 1,
-        accommodationType: 1,
-        minCapacity: 1,
-        maxCapacity: 1,
-        amenities: 1,
-        rentalUnit: 1,
-        serviceCategory: 1,
-        paymentStatus: 1,
-        paymentStatusText: 1,
-        transactionId: 1,
-        billingStatus: 1,
-        hasBilling: 1,
-        billingHistoryCount: 1,
-        hasPartial: 1,
-        hasFullyPaid: 1,
-
-        orderType: { $literal: null },
-        deliveryLocation: { $literal: null },
+        isCompleted: "$isDone",
+        displayAmount: "$totalPrice",
+        originalAmount: "$totalPrice",
       },
     },
   ]);
 
-  console.log(`📊 Total Confirmed Bookings: ${bookings.length}`);
-
   // =========================
-  // ORDERS AGGREGATION
+  // AGGREGATE ORDERS - FULL PIPELINE
   // =========================
-  console.log("📚 ===== FETCHING ORDERS =====");
-
   const orders = await Order.aggregate([
-    { $match: orderMatch },
+    // 1. Base match
+    { $match: { status: "completed", "payment.status": { $ne: "paid" }, isDone: { $ne: true }, ...userFilter } },
 
+    // 2. Exclude via billing history lookup
+    {
+      $lookup: {
+        from: "billinghistories",
+        localField: "orderId",
+        foreignField: "bookings.orderId",
+        as: "billingCheck",
+      },
+    },
+    // ✅ EXCLUDE any na may existing billing history
+    { $match: { billingCheck: { $size: 0 } } },
+
+    // 3. Populate customer/user
     {
       $lookup: {
         from: "userloginschemas",
@@ -916,413 +322,52 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res) => {
           $cond: {
             if: { $gt: [{ $size: "$userArray" }, 0] },
             then: { $arrayElemAt: ["$userArray", 0] },
-            else: {
-              _id: null,
-              name: "Guest User",
-              email: "guest@example.com",
-              avatar: null,
-              image: null,
-            },
+            else: { name: "Guest User", email: "guest@example.com" },
           },
         },
       },
     },
-    {
-      $project: {
-        userArray: 0,
-      },
-    },
+    { $project: { userArray: 0 } },
 
-    {
-      $lookup: {
-        from: "billinghistories",
-        let: {
-          orderId: "$orderId",
-          orderNumber: "$orderNumber",
-        },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $and: [
-                  {
-                    $or: [
-                      { $in: ["$$orderId", "$bookings.orderId"] },
-                      { $eq: ["$bookings.orderId", "$$orderId"] },
-                      { $in: ["$$orderId", "$bookings.referenceNo"] },
-                      { $eq: ["$bookings.referenceNo", "$$orderId"] },
-                      { $in: ["$$orderNumber", "$bookings.orderNumber"] },
-                      { $eq: ["$bookings.orderNumber", "$$orderNumber"] },
-                    ],
-                  },
-                  {
-                    $or: [
-                      { $eq: ["$status", "partial"] },
-                      { $eq: ["$paymentDetails.paymentType", "partial"] },
-                    ],
-                  },
-                ],
-              },
-            },
-          },
-          {
-            $addFields: {
-              matchingBooking: {
-                $arrayElemAt: [
-                  {
-                    $filter: {
-                      input: "$bookings",
-                      as: "b",
-                      cond: {
-                        $or: [
-                          { $eq: ["$$b.orderId", "$$orderId"] },
-                          { $eq: ["$$b.referenceNo", "$$orderId"] },
-                          { $eq: ["$$b.orderNumber", "$$orderNumber"] },
-                        ],
-                      },
-                    },
-                  },
-                  0,
-                ],
-              },
-            },
-          },
-          {
-            $match: {
-              matchingBooking: { $ne: null },
-            },
-          },
-          {
-            $sort: { createdAt: -1 },
-          },
-          {
-            $limit: 1,
-          },
-          {
-            $project: {
-              _id: 0,
-              transactionId: 1,
-              status: 1,
-              paymentDetails: 1,
-              "matchingBooking.paymentStatus": 1,
-              "matchingBooking.paymentAmount": 1,
-              "matchingBooking.remainingBalance": 1,
-              "matchingBooking.amount": 1,
-              createdAt: 1,
-            },
-          },
-        ],
-        as: "partialBilling",
-      },
-    },
-
-    {
-      $lookup: {
-        from: "billinghistories",
-        let: {
-          orderId: "$orderId",
-          orderNumber: "$orderNumber",
-        },
-        pipeline: [
-          {
-            $match: {
-              $expr: {
-                $or: [
-                  { $in: ["$$orderId", "$bookings.orderId"] },
-                  { $eq: ["$bookings.orderId", "$$orderId"] },
-                  { $in: ["$$orderId", "$bookings.referenceNo"] },
-                  { $eq: ["$bookings.referenceNo", "$$orderId"] },
-                  { $in: ["$$orderNumber", "$bookings.orderNumber"] },
-                  { $eq: ["$bookings.orderNumber", "$$orderNumber"] },
-                ],
-              },
-            },
-          },
-          {
-            $addFields: {
-              matchingBooking: {
-                $arrayElemAt: [
-                  {
-                    $filter: {
-                      input: "$bookings",
-                      as: "b",
-                      cond: {
-                        $or: [
-                          { $eq: ["$$b.orderId", "$$orderId"] },
-                          { $eq: ["$$b.referenceNo", "$$orderId"] },
-                          { $eq: ["$$b.orderNumber", "$$orderNumber"] },
-                        ],
-                      },
-                    },
-                  },
-                  0,
-                ],
-              },
-            },
-          },
-          {
-            $match: {
-              matchingBooking: { $ne: null },
-            },
-          },
-          {
-            $sort: { createdAt: -1 },
-          },
-          {
-            $project: {
-              status: 1,
-              paymentDetails: 1,
-            },
-          },
-        ],
-        as: "allBilling",
-      },
-    },
-
+    // 4. Computed fields
     {
       $addFields: {
-        resolvedCustomerName: {
-          $ifNull: ["$customerName", "$user.name"],
-        },
-        resolvedOrderType: {
-          $ifNull: ["$orderType", "$delivery.type"],
-        },
-        resolvedDeliveryLocation: {
-          $ifNull: [
-            "$deliveryLocation",
-            "$delivery.DeliveryLocationName",
-            "$customer.room",
-          ],
-        },
-
         customerName: { $ifNull: ["$customerName", "$user.name"] },
         customerEmail: "$user.email",
-        itemCount: { $size: "$items" },
-        latestPartial: { $arrayElemAt: ["$partialBilling", 0] },
-        hasPartial: { $gt: [{ $size: "$partialBilling" }, 0] },
-        hasFullyPaid: {
-          $gt: [
-            {
-              $size: {
-                $filter: {
-                  input: "$allBilling",
-                  as: "b",
-                  cond: {
-                    $or: [
-                      { $eq: ["$$b.status", "fully_paid"] },
-                      { $eq: ["$$b.status", "completed"] },
-                      { $eq: ["$$b.paymentDetails.paymentType", "full"] },
-                    ],
-                  },
-                },
-              },
-            },
-            0,
-          ],
-        },
-        partialPaymentAmount: {
-          $cond: {
-            if: { $gt: [{ $size: "$partialBilling" }, 0] },
-            then: "$latestPartial.matchingBooking.paymentAmount",
-            else: 0,
-          },
-        },
-        partialRemainingBalance: {
-          $cond: {
-            if: { $gt: [{ $size: "$partialBilling" }, 0] },
-            then: "$latestPartial.matchingBooking.remainingBalance",
-            else: null,
-          },
-        },
-        partialTransactionId: {
-          $cond: {
-            if: { $gt: [{ $size: "$partialBilling" }, 0] },
-            then: "$latestPartial.transactionId",
-            else: null,
-          },
-        },
-      },
-    },
-
-    {
-      $addFields: {
-        originalAmount: "$totals.totalAmount",
-        displayAmount: {
-          $cond: {
-            if: {
-              $and: [
-                { $eq: ["$hasPartial", true] },
-                { $gt: ["$partialPaymentAmount", 0] },
-              ],
-            },
-            then: {
-              $subtract: ["$totals.totalAmount", "$partialPaymentAmount"],
-            },
-            else: "$totals.totalAmount",
-          },
-        },
-        paymentStatus: {
-          $cond: {
-            if: { $eq: ["$hasFullyPaid", true] },
-            then: "fully_paid",
-            else: {
-              $cond: {
-                if: { $eq: ["$hasPartial", true] },
-                then: "partial",
-                else: "pending",
-              },
-            },
-          },
-        },
-        paymentStatusText: {
-          $cond: {
-            if: { $eq: ["$hasFullyPaid", true] },
-            then: "Fully Paid",
-            else: {
-              $cond: {
-                if: { $eq: ["$hasPartial", true] },
-                then: "Partially Paid",
-                else: "No Payment Yet",
-              },
-            },
-          },
-        },
-        remainingBalance: {
-          $cond: {
-            if: { $eq: ["$hasPartial", true] },
-            then: "$partialRemainingBalance",
-            else: "$totals.totalAmount",
-          },
-        },
-        transactionId: "$partialTransactionId",
-        billingStatus: "$paymentStatus",
-        hasBilling: { $gt: [{ $size: "$allBilling" }, 0] },
-        billingHistoryCount: { $size: "$allBilling" },
-      },
-    },
-
-    {
-      $project: {
-        _id: 1,
-        type: { $literal: "Order" },
         orderNumber: "$orderId",
-        referenceNo: "$orderId",
-        title: { $literal: "Food Order" },
-        originalAmount: 1,
-        partialPaymentAmount: 1,
-        amount: { $ifNull: ["$displayAmount", 0] },
-        displayAmount: 1,
-        remainingBalance: 1,
         status: "$status",
         orderStatus: "$status",
-        deliveryStatus: "$delivery.status",
         createdAt: "$orderDate",
-
-        customer: {
-          _id: "$user._id",
-          name: { $ifNull: ["$customerName", "$user.name"] },
-          email: "$user.email",
-          avatar: "$user.avatar",
-          image: "$user.image",
-        },
-        customerName: { $ifNull: ["$customerName", "$user.name"] },
-        customerEmail: 1,
-        orderId: 1,
-        items: 1,
-        itemCount: 1,
-        totals: 1,
-        subtotal: "$totals.subtotal",
-        tax: "$totals.tax",
-        discount: "$totals.discount",
-        grandTotal: "$totals.grandTotal",
-        payment: 1,
-        paymentMethod: "$payment.method",
-        delivery: 1,
-        deliveryAddress: "$delivery.address",
-        paymentStatus: 1,
-        paymentStatusText: 1,
-        transactionId: 1,
-        billingStatus: 1,
-        hasBilling: 1,
-        billingHistoryCount: 1,
-        hasPartial: 1,
-        hasFullyPaid: 1,
-
-        orderType: {
-          $ifNull: ["$orderType", "$delivery.type", "dine-in"],
-        },
-        deliveryLocation: {
-          $ifNull: [
-            "$deliveryLocation",
-            "$delivery.DeliveryLocationName",
-            "$customer.room",
-            "",
-          ],
-        },
+        type: { $literal: "Order" },
+        displayAmount: "$totals.totalAmount",
+        originalAmount: "$totals.totalAmount",
+        isCompleted: "$isDone",
       },
     },
   ]);
 
-  console.log(`📊 Total Orders: ${orders.length}`);
-
   // =========================
-  // COMBINE & SORT
+  // RESPONSE
   // =========================
-  const data = [...bookings, ...orders].sort(
-    (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+  const data = [...bookings, ...orders].sort((a, b) =>
+    new Date(b.createdAt) - new Date(a.createdAt)
   );
 
-  console.log(`📊 Total Combined: ${data.length} items`);
 
-  // =========================
-  // TOTALS
-  // =========================
-  const bookingTotal = bookings.reduce(
-    (sum, item) => sum + Number(item.displayAmount || item.amount || 0),
-    0
-  );
-
-  const orderTotal = orders.reduce(
-    (sum, item) => sum + Number(item.displayAmount || item.amount || 0),
-    0
-  );
-
-  const bookingStatusCounts = bookings.reduce((acc, item) => {
-    const status = item.paymentStatusText || item.status || "Unknown";
-    acc[status] = (acc[status] || 0) + 1;
-    return acc;
-  }, {});
-
-  const orderStatusCounts = orders.reduce((acc, item) => {
-    const status = item.paymentStatusText || item.status || "Unknown";
-    acc[status] = (acc[status] || 0) + 1;
-    return acc;
-  }, {});
-
-  const orderTypeCounts = orders.reduce((acc, item) => {
-    const key = item.orderType || "unknown";
-    acc[key] = (acc[key] || 0) + 1;
-    return acc;
-  }, {});
 
   res.status(200).json({
     success: true,
+    data,
+    totalItems: data.length,
     summary: {
-      bookingTotal,
-      orderTotal,
-      grandTotal: bookingTotal + orderTotal,
+      bookingTotal: bookings.reduce((s, b) => s + Number(b.displayAmount || 0), 0),
+      orderTotal: orders.reduce((s, o) => s + Number(o.displayAmount || 0), 0),
       totalBookings: bookings.length,
       totalOrders: orders.length,
-      orderTypeCounts,
     },
-    statusSummary: {
-      booking: bookingStatusCounts,
-      order: orderStatusCounts,
-    },
-    totalItems: data.length,
-    data,
   });
 });
+
 
 // =====================================
 // GET ALL BOOKINGS
@@ -1343,7 +388,11 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
 
     if (dateFrom || dateTo) {
       filter.created_at = {};
-      if (dateFrom) filter.created_at.$gte = new Date(dateFrom);
+
+      if (dateFrom) {
+        filter.created_at.$gte = new Date(dateFrom);
+      }
+
       if (dateTo) {
         const endOfDay = new Date(dateTo);
         endOfDay.setHours(23, 59, 59, 999);
@@ -1376,7 +425,12 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
           as: "customerUser",
         },
       },
-      { $unwind: { path: "$customerUser", preserveNullAndEmptyArrays: true } },
+      {
+        $unwind: {
+          path: "$customerUser",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
 
       {
         $lookup: {
@@ -1386,13 +440,21 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
           as: "customer",
         },
       },
-      { $unwind: { path: "$customer", preserveNullAndEmptyArrays: true } },
+      {
+        $unwind: {
+          path: "$customer",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
 
       // ACCOMMODATION
       {
         $lookup: {
           from: "accommodations",
-          let: { id: "$bookingItemId", model: "$bookingItemModel" },
+          let: {
+            id: "$bookingItemId",
+            model: "$bookingItemModel",
+          },
           pipeline: [
             {
               $match: {
@@ -1413,7 +475,10 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
       {
         $lookup: {
           from: "services",
-          let: { id: "$bookingItemId", model: "$bookingItemModel" },
+          let: {
+            id: "$bookingItemId",
+            model: "$bookingItemModel",
+          },
           pipeline: [
             {
               $match: {
@@ -1434,7 +499,10 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
       {
         $lookup: {
           from: "activities",
-          let: { id: "$bookingItemId", model: "$bookingItemModel" },
+          let: {
+            id: "$bookingItemId",
+            model: "$bookingItemModel",
+          },
           pipeline: [
             {
               $match: {
@@ -1455,7 +523,10 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
       {
         $lookup: {
           from: "rentals",
-          let: { id: "$bookingItemId", model: "$bookingItemModel" },
+          let: {
+            id: "$bookingItemId",
+            model: "$bookingItemModel",
+          },
           pipeline: [
             {
               $match: {
@@ -1479,20 +550,36 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
             $switch: {
               branches: [
                 {
-                  case: { $eq: ["$bookingItemModel", "Accommodation"] },
-                  then: { $arrayElemAt: ["$accommodation", 0] },
+                  case: {
+                    $eq: ["$bookingItemModel", "Accommodation"],
+                  },
+                  then: {
+                    $arrayElemAt: ["$accommodation", 0],
+                  },
                 },
                 {
-                  case: { $eq: ["$bookingItemModel", "Service"] },
-                  then: { $arrayElemAt: ["$service", 0] },
+                  case: {
+                    $eq: ["$bookingItemModel", "Service"],
+                  },
+                  then: {
+                    $arrayElemAt: ["$service", 0],
+                  },
                 },
                 {
-                  case: { $eq: ["$bookingItemModel", "Activity"] },
-                  then: { $arrayElemAt: ["$activity", 0] },
+                  case: {
+                    $eq: ["$bookingItemModel", "Activity"],
+                  },
+                  then: {
+                    $arrayElemAt: ["$activity", 0],
+                  },
                 },
                 {
-                  case: { $eq: ["$bookingItemModel", "Rental"] },
-                  then: { $arrayElemAt: ["$rental", 0] },
+                  case: {
+                    $eq: ["$bookingItemModel", "Rental"],
+                  },
+                  then: {
+                    $arrayElemAt: ["$rental", 0],
+                  },
                 },
               ],
               default: null,
@@ -1516,9 +603,15 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
               $match: {
                 $expr: {
                   $or: [
-                    { $eq: ["$bookings.bookingNumber", "$$bookingRef"] },
-                    { $eq: ["$bookings._id", "$$bookingId"] },
-                    { $in: ["$$bookingRef", "$bookings.bookingNumber"] },
+                    {
+                      $eq: ["$bookings.bookingNumber", "$$bookingRef"],
+                    },
+                    {
+                      $eq: ["$bookings._id", "$$bookingId"],
+                    },
+                    {
+                      $in: ["$$bookingRef", "$bookings.bookingNumber"],
+                    },
                   ],
                 },
               },
@@ -1533,8 +626,12 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
                         as: "b",
                         cond: {
                           $or: [
-                            { $eq: ["$$b.bookingNumber", "$$bookingRef"] },
-                            { $eq: ["$$b._id", "$$bookingId"] },
+                            {
+                              $eq: ["$$b.bookingNumber", "$$bookingRef"],
+                            },
+                            {
+                              $eq: ["$$b._id", "$$bookingId"],
+                            },
                           ],
                         },
                       },
@@ -1550,7 +647,9 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
               },
             },
             {
-              $sort: { createdAt: -1 },
+              $sort: {
+                createdAt: -1,
+              },
             },
             {
               $project: {
@@ -1575,22 +674,34 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
       // =========================
       {
         $addFields: {
-          latestBilling: { $arrayElemAt: ["$billingHistory", 0] },
+          latestBilling: {
+            $arrayElemAt: ["$billingHistory", 0],
+          },
+
           allBilling: "$billingHistory",
-          hasBilling: { $gt: [{ $size: "$billingHistory" }, 0] },
+
+          hasBilling: {
+            $gt: [{ $size: "$billingHistory" }, 0],
+          },
 
           paymentStatus: {
             $cond: {
-              if: { $gt: [{ $size: "$billingHistory" }, 0] },
+              if: {
+                $gt: [{ $size: "$billingHistory" }, 0],
+              },
               then: {
                 $switch: {
                   branches: [
                     {
-                      case: { $eq: ["$latestBilling.status", "fully_paid"] },
+                      case: {
+                        $eq: ["$latestBilling.status", "fully_paid"],
+                      },
                       then: "fully_paid",
                     },
                     {
-                      case: { $eq: ["$latestBilling.status", "partial"] },
+                      case: {
+                        $eq: ["$latestBilling.status", "partial"],
+                      },
                       then: "partial",
                     },
                     {
@@ -1602,7 +713,9 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
                               "full",
                             ],
                           },
-                          { $eq: ["$latestBilling.status", "completed"] },
+                          {
+                            $eq: ["$latestBilling.status", "completed"],
+                          },
                         ],
                       },
                       then: "fully_paid",
@@ -1617,15 +730,21 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
 
           totalPaidAmount: {
             $cond: {
-              if: { $gt: [{ $size: "$billingHistory" }, 0] },
-              then: { $sum: "$billingHistory.paymentDetails.paymentAmount" },
+              if: {
+                $gt: [{ $size: "$billingHistory" }, 0],
+              },
+              then: {
+                $sum: "$billingHistory.paymentDetails.paymentAmount",
+              },
               else: 0,
             },
           },
 
           bookingPaymentAmount: {
             $cond: {
-              if: { $gt: [{ $size: "$billingHistory" }, 0] },
+              if: {
+                $gt: [{ $size: "$billingHistory" }, 0],
+              },
               then: "$latestBilling.matchingBooking.paymentAmount",
               else: 0,
             },
@@ -1633,10 +752,14 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
 
           remainingBalance: {
             $cond: {
-              if: { $gt: [{ $size: "$billingHistory" }, 0] },
+              if: {
+                $gt: [{ $size: "$billingHistory" }, 0],
+              },
               then: {
                 $cond: {
-                  if: { $eq: ["$latestBilling.status", "partial"] },
+                  if: {
+                    $eq: ["$latestBilling.status", "partial"],
+                  },
                   then: "$latestBilling.matchingBooking.remainingBalance",
                   else: 0,
                 },
@@ -1647,22 +770,29 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
 
           isFullyPaid: {
             $cond: {
-              if: { $gt: [{ $size: "$billingHistory" }, 0] },
+              if: {
+                $gt: [{ $size: "$billingHistory" }, 0],
+              },
               then: {
                 $or: [
-                  { $eq: ["$latestBilling.status", "fully_paid"] },
-                  { $eq: ["$latestBilling.status", "completed"] },
-                  { $eq: ["$latestBilling.paymentDetails.paymentType", "full"] },
+                  {
+                    $eq: ["$latestBilling.status", "fully_paid"],
+                  },
+                  {
+                    $eq: ["$latestBilling.status", "completed"],
+                  },
+                  {
+                    $eq: [
+                      "$latestBilling.paymentDetails.paymentType",
+                      "full",
+                    ],
+                  },
                 ],
               },
               else: false,
             },
           },
 
-          // ============================================================
-          // ✅ FIXED: isPayment = true LANG kung may FULLY_PAID status
-          //    sa billingHistory (hindi lang basta may match)
-          // ============================================================
           isPayment: {
             $gt: [
               {
@@ -1672,12 +802,23 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
                     as: "b",
                     cond: {
                       $or: [
-                        { $eq: ["$$b.status", "fully_paid"] },
-                        { $eq: ["$$b.status", "completed"] },
+                        {
+                          $eq: ["$$b.status", "fully_paid"],
+                        },
+                        {
+                          $eq: ["$$b.status", "completed"],
+                        },
                         {
                           $and: [
-                            { $eq: ["$$b.paymentDetails.paymentType", "full"] },
-                            { $eq: ["$$b.status", "completed"] },
+                            {
+                              $eq: [
+                                "$$b.paymentDetails.paymentType",
+                                "full",
+                              ],
+                            },
+                            {
+                              $eq: ["$$b.status", "completed"],
+                            },
                           ],
                         },
                       ],
@@ -1696,10 +837,11 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
       // =========================
       {
         $addFields: {
-          // Gamitin ang totalPrice kung mayroon
           originalAmount: {
             $cond: {
-              if: { $gt: ["$totalPrice", 0] },
+              if: {
+                $gt: ["$totalPrice", 0],
+              },
               then: "$totalPrice",
               else: "$amount",
             },
@@ -1709,15 +851,21 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
             $cond: {
               if: {
                 $and: [
-                  { $eq: ["$paymentStatus", "partial"] },
-                  { $gt: ["$bookingPaymentAmount", 0] },
+                  {
+                    $eq: ["$paymentStatus", "partial"],
+                  },
+                  {
+                    $gt: ["$bookingPaymentAmount", 0],
+                  },
                 ],
               },
               then: {
                 $subtract: [
                   {
                     $cond: {
-                      if: { $gt: ["$totalPrice", 0] },
+                      if: {
+                        $gt: ["$totalPrice", 0],
+                      },
                       then: "$totalPrice",
                       else: "$amount",
                     },
@@ -1727,7 +875,9 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
               },
               else: {
                 $cond: {
-                  if: { $gt: ["$totalPrice", 0] },
+                  if: {
+                    $gt: ["$totalPrice", 0],
+                  },
                   then: "$totalPrice",
                   else: "$amount",
                 },
@@ -1739,16 +889,22 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
             $switch: {
               branches: [
                 {
-                  case: { $eq: ["$paymentStatus", "fully_paid"] },
+                  case: {
+                    $eq: ["$paymentStatus", "fully_paid"],
+                  },
                   then: 0,
                 },
                 {
-                  case: { $eq: ["$paymentStatus", "partial"] },
+                  case: {
+                    $eq: ["$paymentStatus", "partial"],
+                  },
                   then: {
                     $subtract: [
                       {
                         $cond: {
-                          if: { $gt: ["$totalPrice", 0] },
+                          if: {
+                            $gt: ["$totalPrice", 0],
+                          },
                           then: "$totalPrice",
                           else: "$amount",
                         },
@@ -1760,7 +916,9 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
               ],
               default: {
                 $cond: {
-                  if: { $gt: ["$totalPrice", 0] },
+                  if: {
+                    $gt: ["$totalPrice", 0],
+                  },
                   then: "$totalPrice",
                   else: "$amount",
                 },
@@ -1772,11 +930,15 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
             $switch: {
               branches: [
                 {
-                  case: { $eq: ["$paymentStatus", "fully_paid"] },
+                  case: {
+                    $eq: ["$paymentStatus", "fully_paid"],
+                  },
                   then: "Fully Paid",
                 },
                 {
-                  case: { $eq: ["$paymentStatus", "partial"] },
+                  case: {
+                    $eq: ["$paymentStatus", "partial"],
+                  },
                   then: "Partially Paid",
                 },
               ],
@@ -1784,12 +946,14 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
             },
           },
 
-          paymentCount: { $size: "$billingHistory" },
+          paymentCount: {
+            $size: "$billingHistory",
+          },
         },
       },
 
       // =========================
-      // 7. CLEANUP (EXCLUSION ONLY)
+      // 6. CLEANUP (EXCLUSION ONLY)
       // =========================
       {
         $project: {
@@ -1800,19 +964,27 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
           customerUser: 0,
           billingHistory: 0,
           latestBilling: 0,
-          allBilling: 0,
-          // ✅ WALANG isPayment: 1 dito
-          //    Automatic nang kasama sa output dahil nasa $addFields na
         },
       },
 
       // =========================
-      // 8. PAGINATION (FACET)
+      // 7. PAGINATION (FACET)
       // =========================
       {
         $facet: {
-          metadata: [{ $count: "total" }],
-          data: [{ $skip: skip }, { $limit: pageSize }],
+          metadata: [
+            {
+              $count: "total",
+            },
+          ],
+          data: [
+            {
+              $skip: skip,
+            },
+            {
+              $limit: pageSize,
+            },
+          ],
         },
       },
     ]);
@@ -1820,7 +992,6 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
     const totalCount = results[0].metadata[0]?.total || 0;
     const bookings = results[0].data;
     const totalPages = Math.ceil(totalCount / pageSize);
-    console.log("bookings", bookings);
 
     return res.status(200).json({
       success: true,
@@ -1831,18 +1002,19 @@ exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
       data: bookings,
     });
   } catch (error) {
-    console.error("❌ [getAllBookings] Error:", error);
-    console.error("❌ [getAllBookings] Stack:", error.stack);
     return res.status(500).json({
       success: false,
       message: "Failed to fetch bookings",
       error: error.message,
       errorName: error.name,
       errorCode: error.code,
-      ...(process.env.NODE_ENV === "development" && { stack: error.stack }),
+      ...(process.env.NODE_ENV === "development" && {
+        stack: error.stack,
+      }),
     });
   }
 });
+
 
 exports.createBooking = AsyncErrorHandler(async (req, res) => {
   try {
@@ -1914,10 +1086,6 @@ exports.createBooking = AsyncErrorHandler(async (req, res) => {
       // 1B. NEW WALK-IN (walang userId)
       // =====================================
       else {
-        console.log(
-          `ℹ️ Walk-in booking by ${role} — skipping email/password requirement`
-        );
-
         const customer = await Customer.create({
           first_name: first_name || "Walk-in",
           last_name: last_name || "Guest",
@@ -2318,8 +1486,6 @@ exports.createBooking = AsyncErrorHandler(async (req, res) => {
       io.to("admin").emit("newNotification", notifPayload);
       io.to("receptionist").emit("newNotification", notifPayload);
       io.to("receptionist").emit("createBooking", notifPayload);
-
-      console.log("🔔 NOTIFICATION EMITTED TO ADMIN + RECEPTIONIST ONLY");
     }
 
     // =====================================
@@ -2364,12 +1530,6 @@ exports.createBooking = AsyncErrorHandler(async (req, res) => {
 
     res.status(201).json(responseData);
   } catch (error) {
-    console.error("=".repeat(60));
-    console.error("❌ CREATE BOOKING ERROR:", error);
-    console.error("❌ Error message:", error.message);
-    console.error("❌ Error stack:", error.stack);
-    console.error("=".repeat(60));
-
     return res.status(500).json({
       success: false,
       message: "Failed to create booking",
@@ -2398,6 +1558,7 @@ exports.getSingleBooking = AsyncErrorHandler(async (req, res) => {
   });
 });
 
+
 // =====================================
 // UPDATE BOOKING STATUS
 // =====================================
@@ -2408,11 +1569,11 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
       approverId,
       checkIn,
       checkOut,
+      totalAdult,
+      totalChild,
       expected_stay,
-      actualNumberGuest, // ✅ idinagdag
+      actualNumberGuest,
     } = req.body;
-
-    console.log("req.body", req.body);
 
     let booking = await ActionBooking.findById(req.params.id);
 
@@ -2424,7 +1585,8 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
     }
 
     // =========================
-    // BUILD UPDATE OBJECT (IGNORE EMPTY VALUES)
+    // BUILD UPDATE OBJECT
+    // IGNORE EMPTY VALUES
     // =========================
     const updateData = Object.fromEntries(
       Object.entries({
@@ -2432,31 +1594,95 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
         approverId,
         checkIn,
         checkOut,
+        totalAdult,
+        totalChild,
         expected_stay,
-        actualNumberGuest, // ✅ idinagdag
+        actualNumberGuest,
       }).filter(
-        ([_, value]) => value !== undefined && value !== null && value !== ""
+        ([_, value]) =>
+          value !== undefined &&
+          value !== null &&
+          value !== ""
       )
     );
 
-    // ✅ Cast actualNumberGuest sa Number + validation
-    if (updateData.actualNumberGuest !== undefined) {
-      updateData.actualNumberGuest = Number(updateData.actualNumberGuest);
-      if (Number.isNaN(updateData.actualNumberGuest)) {
+    // =========================
+    // VALIDATE TOTAL ADULT
+    // =========================
+    if (updateData.totalAdult !== undefined) {
+      updateData.totalAdult = Number(updateData.totalAdult);
+
+      if (
+        Number.isNaN(updateData.totalAdult) ||
+        updateData.totalAdult < 0
+      ) {
         return res.status(400).json({
           success: false,
-          message: "actualNumberGuest must be a valid number",
-        });
-      }
-      if (updateData.actualNumberGuest < 1) {
-        return res.status(400).json({
-          success: false,
-          message: "actualNumberGuest must be at least 1",
+          message: "totalAdult must be a valid non-negative number",
         });
       }
     }
 
-    // ✅ Require actualNumberGuest kapag CheckIn
+    // =========================
+    // VALIDATE TOTAL CHILD
+    // =========================
+    if (updateData.totalChild !== undefined) {
+      updateData.totalChild = Number(updateData.totalChild);
+
+      if (
+        Number.isNaN(updateData.totalChild) ||
+        updateData.totalChild < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "totalChild must be a valid non-negative number",
+        });
+      }
+    }
+
+    // =========================
+    // AUTO COMPUTE TOTAL GUEST
+    // totalAdult + totalChild
+    // =========================
+    if (
+      updateData.totalAdult !== undefined ||
+      updateData.totalChild !== undefined
+    ) {
+      const finalAdult =
+        updateData.totalAdult !== undefined
+          ? updateData.totalAdult
+          : booking.totalAdult || 0;
+
+      const finalChild =
+        updateData.totalChild !== undefined
+          ? updateData.totalChild
+          : booking.totalChild || 0;
+
+      updateData.actualNumberGuest = finalAdult + finalChild;
+    }
+
+    // =========================
+    // VALIDATE ACTUAL NUMBER GUEST
+    // =========================
+    if (updateData.actualNumberGuest !== undefined) {
+      updateData.actualNumberGuest = Number(
+        updateData.actualNumberGuest
+      );
+
+      if (
+        Number.isNaN(updateData.actualNumberGuest) ||
+        updateData.actualNumberGuest < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "actualNumberGuest must be a valid non-negative number",
+        });
+      }
+    }
+
+    // =========================
+    // REQUIRE GUEST COUNT WHEN CHECK-IN
+    // =========================
     if (updateData.status === "CheckIn") {
       if (
         updateData.actualNumberGuest === undefined ||
@@ -2464,17 +1690,26 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
       ) {
         return res.status(400).json({
           success: false,
-          message: "actualNumberGuest is required when status is CheckIn",
+          message: "At least one guest is required when status is CheckIn",
         });
       }
     }
 
-    // Auto-compute checkOut kung may checkIn at expected_stay pero walang checkOut
-    if (updateData.checkIn && updateData.expected_stay && !updateData.checkOut) {
+    // =========================
+    // AUTO COMPUTE CHECKOUT
+    // =========================
+    if (
+      updateData.checkIn &&
+      updateData.expected_stay &&
+      !updateData.checkOut
+    ) {
       const checkInDate = new Date(updateData.checkIn);
+
       checkInDate.setDate(
-        checkInDate.getDate() + parseInt(updateData.expected_stay)
+        checkInDate.getDate() +
+        parseInt(updateData.expected_stay)
       );
+
       updateData.checkOut = checkInDate;
     }
 
@@ -2485,16 +1720,16 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
       });
     }
 
-    console.log("📝 Update data:", updateData);
-
     // =========================
-    // RECOMPUTE PRICE KUNG MAY CHANGES SA STAY O CHECK-IN
+    // RECOMPUTE PRICE
     // =========================
     if (
       updateData.expected_stay !== undefined ||
       updateData.checkIn !== undefined
     ) {
-      const newCheckIn = updateData.checkIn || booking.checkIn;
+      const newCheckIn =
+        updateData.checkIn || booking.checkIn;
+
       const newExpectedStay =
         updateData.expected_stay !== undefined
           ? updateData.expected_stay
@@ -2504,7 +1739,9 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
         booking.bookingItemId,
         booking.bookingItemModel
       );
+
       const isWeekend = isWeekendDate(newCheckIn);
+
       const totalPrice = computeTotalPrice(
         unitPrice,
         newExpectedStay,
@@ -2521,15 +1758,19 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
     // =========================
     Object.assign(booking, updateData);
 
-    // Ito ang magti-trigger ng pre-save at post-save middleware
     await booking.save();
 
     // =========================
     // ENRICHED BOOKING (LOOKUP)
     // =========================
     const detailedBookingArray = await ActionBooking.aggregate([
-      { $match: { _id: booking._id } },
+      {
+        $match: {
+          _id: booking._id,
+        },
+      },
 
+      // CUSTOMER USER
       {
         $lookup: {
           from: "userloginschemas",
@@ -2538,8 +1779,14 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
           as: "customerUser",
         },
       },
-      { $unwind: { path: "$customerUser", preserveNullAndEmptyArrays: true } },
+      {
+        $unwind: {
+          path: "$customerUser",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
 
+      // CUSTOMER
       {
         $lookup: {
           from: "customers",
@@ -2548,13 +1795,21 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
           as: "customer",
         },
       },
-      { $unwind: { path: "$customer", preserveNullAndEmptyArrays: true } },
+      {
+        $unwind: {
+          path: "$customer",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
 
       // ACCOMMODATION
       {
         $lookup: {
           from: "accommodations",
-          let: { id: "$bookingItemId", model: "$bookingItemModel" },
+          let: {
+            id: "$bookingItemId",
+            model: "$bookingItemModel",
+          },
           pipeline: [
             {
               $match: {
@@ -2575,7 +1830,10 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
       {
         $lookup: {
           from: "services",
-          let: { id: "$bookingItemId", model: "$bookingItemModel" },
+          let: {
+            id: "$bookingItemId",
+            model: "$bookingItemModel",
+          },
           pipeline: [
             {
               $match: {
@@ -2596,7 +1854,10 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
       {
         $lookup: {
           from: "activities",
-          let: { id: "$bookingItemId", model: "$bookingItemModel" },
+          let: {
+            id: "$bookingItemId",
+            model: "$bookingItemModel",
+          },
           pipeline: [
             {
               $match: {
@@ -2617,7 +1878,10 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
       {
         $lookup: {
           from: "rentals",
-          let: { id: "$bookingItemId", model: "$bookingItemModel" },
+          let: {
+            id: "$bookingItemId",
+            model: "$bookingItemModel",
+          },
           pipeline: [
             {
               $match: {
@@ -2641,20 +1905,36 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
             $switch: {
               branches: [
                 {
-                  case: { $eq: ["$bookingItemModel", "Accommodation"] },
-                  then: { $arrayElemAt: ["$accommodation", 0] },
+                  case: {
+                    $eq: ["$bookingItemModel", "Accommodation"],
+                  },
+                  then: {
+                    $arrayElemAt: ["$accommodation", 0],
+                  },
                 },
                 {
-                  case: { $eq: ["$bookingItemModel", "Service"] },
-                  then: { $arrayElemAt: ["$service", 0] },
+                  case: {
+                    $eq: ["$bookingItemModel", "Service"],
+                  },
+                  then: {
+                    $arrayElemAt: ["$service", 0],
+                  },
                 },
                 {
-                  case: { $eq: ["$bookingItemModel", "Activity"] },
-                  then: { $arrayElemAt: ["$activity", 0] },
+                  case: {
+                    $eq: ["$bookingItemModel", "Activity"],
+                  },
+                  then: {
+                    $arrayElemAt: ["$activity", 0],
+                  },
                 },
                 {
-                  case: { $eq: ["$bookingItemModel", "Rental"] },
-                  then: { $arrayElemAt: ["$rental", 0] },
+                  case: {
+                    $eq: ["$bookingItemModel", "Rental"],
+                  },
+                  then: {
+                    $arrayElemAt: ["$rental", 0],
+                  },
                 },
               ],
               default: null,
@@ -2663,6 +1943,7 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
         },
       },
 
+      // REMOVE TEMPORARY LOOKUP FIELDS
       {
         $project: {
           accommodation: 0,
@@ -2674,6 +1955,9 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
       },
     ]);
 
+    // =========================
+    // SOCKET.IO EMIT
+    // =========================
     const io = req.app.get("socketio");
 
     const finalBooking =
@@ -2681,21 +1965,33 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
         ? detailedBookingArray[0]
         : booking.toObject();
 
+    const customerRoom = `user-${booking.customerId}`;
+
     const payload = {
       message: "Booking status updated",
       data: finalBooking,
     };
 
-    const customerRoom = `user-${booking.customerId}`;
-
     if (io) {
-      io.to("admin").emit("booking-status-updated", payload);
-      io.to("receptionist").emit("booking-status-updated", payload);
-      io.to(customerRoom).emit("booking-status-updated", payload);
+      io.to("admin").emit(
+        "booking-status-updated",
+        payload
+      );
 
-      console.log("📡 STATUS EMITTED TO ROOMS");
+      io.to("receptionist").emit(
+        "booking-status-updated",
+        payload
+      );
+
+      io.to(customerRoom).emit(
+        "booking-status-updated",
+        payload
+      );
     }
 
+    // =========================
+    // CUSTOMER NOTIFICATION
+    // =========================
     if (updateData.status) {
       const notification = await Notification.create({
         message: `Your booking status has been updated to ${updateData.status}`,
@@ -2716,24 +2012,29 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
           createdAt: notification.createdAt,
         };
 
-        io.to(customerRoom).emit("newNotification", notifPayload);
-
-        console.log("🔔 NOTIFICATION SENT ONLY TO CUSTOMER");
+        io.to(customerRoom).emit(
+          "newNotification",
+          notifPayload
+        );
       }
     }
 
-    res.status(200).json({
+    // =========================
+    // SUCCESS RESPONSE
+    // =========================
+    return res.status(200).json({
       success: true,
       data: finalBooking,
     });
+
   } catch (error) {
-    console.error(error);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
       message: error.message,
     });
   }
 });
+
 
 // =====================================
 // DELETE BOOKING

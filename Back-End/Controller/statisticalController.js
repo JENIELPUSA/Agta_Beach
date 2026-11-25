@@ -1,9 +1,67 @@
-const ActionBooking = require("../Models/ActionBooking");
+
 const AsyncErrorHandler = require("../Utils/AsyncErrorHandler");
 const mongoose = require("mongoose");
 const BillingHistory = require("../Models/BillingHistorySchema");
-const Customer = require("../Models/CustomerSchema");
-const UserLogin = require("../Models/LogInDentalSchema");
+
+const ActionBooking = require("../Models/ActionBooking");
+const Rental = require("../Models/rentalSchema")
+const Service = require("../Models/serviceSchema ")
+const Accommodation = require("../Models/accommodationSchema")
+const Order = require("../Models/OrderSchema");
+
+exports.GetDashboardCounts = async (req, res) => {
+    try {
+        const [
+            rentalCount,
+            serviceCount,
+            accommodationCount,
+            pendingBookingCount,
+            pendingOrderCount
+        ] = await Promise.all([
+            Rental.countDocuments(),
+
+            Service.countDocuments(),
+
+            Accommodation.countDocuments(),
+
+            // Pending Action Bookings
+            ActionBooking.countDocuments({
+                status: "Pending"
+            }),
+
+            // Pending Orders
+            Order.countDocuments({
+                status: "pending"
+            })
+        ]);
+
+        return res.status(200).json({
+            success: true,
+            message: "Dashboard counts retrieved successfully",
+            data: {
+                rentalCount,
+                serviceCount,
+                accommodationCount,
+                pendingBookingCount,
+                pendingOrderCount,
+
+                totalCount:
+                    rentalCount +
+                    serviceCount +
+                    accommodationCount
+            }
+        });
+
+    } catch (error) {
+        console.error("GetDashboardCounts Error:", error);
+
+        return res.status(500).json({
+            success: false,
+            message: "Failed to retrieve dashboard counts",
+            error: error.message
+        });
+    }
+};
 
 exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
     try {
@@ -16,6 +74,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
             startDate = "",
             endDate = "",
             customerId = "",
+            itemName = "",
         } = req.query;
 
         const matchStage = {};
@@ -32,6 +91,12 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
 
         if (bookingType.trim()) {
             matchStage.bookingItemModel = bookingType;
+        }
+
+        if (itemName.trim()) {
+            matchStage.itemName = {
+                $regex: new RegExp(itemName.trim(), "i"),
+            };
         }
 
         if (isWalkin !== "") {
@@ -182,7 +247,8 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                                 "customer.email": 1,
                                 "customer.avatar": 1,
                                 bookingItemModel: 1,
-                                bookingItemId: 1
+                                bookingItemId: 1,
+                                itemName: 1
                             }
                         }
                     ]
@@ -195,9 +261,9 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
         const statusCounts = results[0].statusCounts || [];
         const typeCounts = results[0].typeCounts || [];
         const walkinData = results[0].walkinCount[0] || { walkins: 0, done: 0, avgStay: 0, totalStays: 0 };
-        const todayCheckInData = results[0].todayCheckIn[0] || { 
-            count: 0, 
-            walkins: 0, 
+        const todayCheckInData = results[0].todayCheckIn[0] || {
+            count: 0,
+            walkins: 0,
             online: 0,
             accommodations: 0,
             services: 0,
@@ -206,7 +272,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
             totalStays: 0,
             avgStay: 0
         };
-        
+
         const todayBookings = results[0].todayBookings || [];
 
         // ============================================
@@ -236,13 +302,13 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
         const now = new Date();
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
         const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-        
+
         const weekStart = new Date(now);
         const day = now.getDay();
         const diff = (day === 0 ? 6 : day - 1);
         weekStart.setDate(now.getDate() - diff);
         weekStart.setHours(0, 0, 0, 0);
-        
+
         const yearStart = new Date(now.getFullYear(), 0, 1);
         const yearEnd = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999);
 
@@ -257,7 +323,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
             {
                 $facet: {
                     totalBills: [{ $count: "count" }],
-                    
+
                     statusCounts: [
                         {
                             $group: {
@@ -266,7 +332,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                             }
                         }
                     ],
-                    
+
                     paymentMethodCounts: [
                         {
                             $group: {
@@ -275,7 +341,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                             }
                         }
                     ],
-                    
+
                     paymentTypeCounts: [
                         {
                             $group: {
@@ -284,7 +350,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                             }
                         }
                     ],
-                    
+
                     revenueSummary: [
                         {
                             $group: {
@@ -304,18 +370,18 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                                     $sum: { $cond: [{ $eq: ["$paymentDetails.paymentType", "partial"] }, 1, 0] }
                                 },
                                 completedPayments: {
-                                    $sum: { 
+                                    $sum: {
                                         $cond: [
                                             { $or: [{ $eq: ["$status", "completed"] }, { $eq: ["$status", "fully_paid"] }] },
-                                            1, 
-                                            0 
+                                            1,
+                                            0
                                         ]
                                     }
                                 }
                             }
                         }
                     ],
-                    
+
                     todayRevenue: [
                         {
                             $match: {
@@ -334,7 +400,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                             }
                         }
                     ],
-                    
+
                     weeklyRevenue: [
                         {
                             $match: {
@@ -353,7 +419,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                             }
                         }
                     ],
-                    
+
                     yearlyRevenue: [
                         {
                             $match: {
@@ -372,7 +438,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                             }
                         }
                     ],
-                    
+
                     monthlyRevenue: [
                         {
                             $group: {
@@ -387,7 +453,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                         },
                         { $sort: { "_id.year": 1, "_id.month": 1 } }
                     ],
-                    
+
                     revenueByMethod: [
                         {
                             $group: {
@@ -399,7 +465,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                         },
                         { $sort: { totalPaid: -1 } }
                     ],
-                    
+
                     revenueByStatus: [
                         {
                             $group: {
@@ -411,7 +477,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                         },
                         { $sort: { totalPaid: -1 } }
                     ],
-                    
+
                     refundSummary: [
                         {
                             $match: { "refund.isRefunded": true }
@@ -427,7 +493,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                             }
                         }
                     ],
-                    
+
                     // ============================================
                     // LATEST 5 BOOKINGS TODAY 
                     // WITH USERLOGIN -> CUSTOMER LOOKUP
@@ -527,15 +593,15 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
         ];
 
         const billingResults = await BillingHistory.aggregate(billingPipeline);
-        
+
         const totalBills = billingResults[0].totalBills[0]?.count || 0;
         const billingStatusCounts = billingResults[0].statusCounts || [];
         const paymentMethodCounts = billingResults[0].paymentMethodCounts || [];
         const paymentTypeCounts = billingResults[0].paymentTypeCounts || [];
-        
-        const revenueData = billingResults[0].revenueSummary[0] || { 
-            grossRevenue: 0, 
-            netRevenue: 0, 
+
+        const revenueData = billingResults[0].revenueSummary[0] || {
+            grossRevenue: 0,
+            netRevenue: 0,
             outstandingBalance: 0,
             totalRefunded: 0,
             totalBills: 0,
@@ -546,30 +612,30 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
             partialPayments: 0,
             completedPayments: 0
         };
-        
+
         const todayData = billingResults[0].todayRevenue[0] || {
             totalAmount: 0,
             totalPaid: 0,
             count: 0
         };
-        
+
         const weeklyData = billingResults[0].weeklyRevenue[0] || {
             totalAmount: 0,
             totalPaid: 0,
             count: 0
         };
-        
+
         const yearlyData = billingResults[0].yearlyRevenue[0] || {
             totalAmount: 0,
             totalPaid: 0,
             count: 0
         };
-        
+
         const revenueByMethod = billingResults[0].revenueByMethod || [];
         const revenueByStatus = billingResults[0].revenueByStatus || [];
-        const refundData = billingResults[0].refundSummary[0] || { 
-            totalRefunded: 0, 
-            count: 0, 
+        const refundData = billingResults[0].refundSummary[0] || {
+            totalRefunded: 0,
+            count: 0,
             avgRefund: 0,
             minRefund: 0,
             maxRefund: 0
@@ -580,7 +646,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
         // Format Monthly Revenue
         const monthlyData = billingResults[0].monthlyRevenue || [];
         const currentYear = now.getFullYear();
-        
+
         const monthlyRevenueFormatted = monthNames.map((monthName, index) => {
             const monthNumber = index + 1;
             const found = monthlyData.find(
@@ -596,7 +662,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
 
         const prevYear = currentYear - 1;
         const previousYearData = monthlyData.filter(item => item._id.year === prevYear);
-        
+
         const previousYearFormatted = monthNames.map((monthName, index) => {
             const monthNumber = index + 1;
             const found = previousYearData.find(
@@ -612,6 +678,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
 
         const statuses = await ActionBooking.distinct("status");
         const bookingTypes = await ActionBooking.distinct("bookingItemModel");
+        const itemNames = await ActionBooking.distinct("itemName");
         const billingStatuses = await BillingHistory.distinct("status");
         const paymentMethods = await BillingHistory.distinct("paymentDetails.method");
         const paymentTypes = ["full", "partial"];
@@ -619,21 +686,21 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
         // Format Today's Bookings
         const formattedTodayBookings = todayBookings.map((booking) => {
             const time = new Date(booking.created_at);
-            const timeStr = time.toLocaleTimeString('en-US', { 
-                hour: '2-digit', 
+            const timeStr = time.toLocaleTimeString('en-US', {
+                hour: '2-digit',
                 minute: '2-digit',
-                hour12: true 
+                hour12: true
             });
-            
+
             const firstName = booking.customer?.first_name || '';
             const lastName = booking.customer?.last_name || '';
             const middleName = booking.customer?.middle_name || '';
             const suffix = booking.customer?.suffix || '';
-            
+
             let fullName = `${firstName} ${lastName}`.trim();
             if (middleName) fullName += ` ${middleName}`;
             if (suffix) fullName += ` ${suffix}`;
-            
+
             return {
                 time: timeStr,
                 guest: fullName || 'Unknown Guest',
@@ -648,24 +715,24 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
             const lastName = item.customer?.last_name || '';
             const middleName = item.customer?.middle_name || '';
             const suffix = item.customer?.suffix || '';
-            
+
             let fullName = `${firstName} ${lastName}`.trim();
             if (middleName) fullName += ` ${middleName}`;
             if (suffix) fullName += ` ${suffix}`;
-            
+
             // If no customer found, try to get from userLogin
             if (!fullName && item.user) {
                 fullName = `${item.user.first_name || ''} ${item.user.last_name || ''}`.trim() || 'Unknown User';
             }
-            
+
             // Format time
             const time = new Date(item.createdAt);
-            const timeStr = time.toLocaleTimeString('en-US', { 
-                hour: '2-digit', 
+            const timeStr = time.toLocaleTimeString('en-US', {
+                hour: '2-digit',
                 minute: '2-digit',
-                hour12: true 
+                hour12: true
             });
-            
+
             return {
                 time: timeStr,
                 transactionId: item.transactionId,
@@ -736,7 +803,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                     averageRefund: Math.round((refundData.avgRefund || 0) * 100) / 100,
                     minRefund: refundData.minRefund,
                     maxRefund: refundData.maxRefund,
-                    
+
                     period: {
                         today: {
                             revenue: todayData.totalPaid,
@@ -758,7 +825,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
                             year: currentYear
                         }
                     },
-                    
+
                     monthly: {
                         currentYear: monthlyRevenueFormatted,
                         previousYear: previousYearFormatted
@@ -784,6 +851,7 @@ exports.DisplayBookings = AsyncErrorHandler(async (req, res) => {
             filters: {
                 bookingStatuses: statuses,
                 bookingTypes,
+                itemNames,
                 billingStatuses,
                 paymentMethods,
                 paymentTypes,

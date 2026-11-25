@@ -9,5 +9,13 @@ router
         authController.protect,Statistical.DisplayBookings
     );
 
+router
+    .route("/GetDashboardCounts")
+    .get(
+        authController.protect,Statistical.GetDashboardCounts
+    );
+    
+    
+
 
 module.exports = router;
