@@ -36,17 +36,17 @@ const UserLoginSchema = new mongoose.Schema(
       type: String,
       required: [true, "Please provide a password"],
       minlength: 6,
-      select: false,                                  // ✅ hindi lalabas sa queries by default
+      select: false,                                  //  hindi lalabas sa queries by default
     },
 
-    // ✅ FIXED: confirmPassword — walang required, === ang validator
+    //  FIXED: confirmPassword — walang required, === ang validator
     confirmPassword: {
       type: String,
-      // ❌ TINANGGAL ang `require`/`required` — hindi na kailangan
+      //  TINANGGAL ang `require`/`required` — hindi na kailangan
       validate: {
         validator: function (val) {
-          if (!val) return true;                      // ✅ skip kung walang value
-          return val === this.password;               // ✅ === hindi =
+          if (!val) return true;                      //  skip kung walang value
+          return val === this.password;               //  === hindi =
         },
         message: "Password & Confirm Password do not match",
       },
@@ -81,11 +81,11 @@ const UserLoginSchema = new mongoose.Schema(
     passwordResetToken: String,
     passwordResetTokenExpires: Date,
   },
-  { timestamps: true }   // ✅ auto createdAt + updatedAt
+  { timestamps: true }   //  auto createdAt + updatedAt
 );
 
 // ============================================================
-// ✅ ISA LANG ANG PRE-SAVE HOOK — nagha-hash ng password
+//  ISA LANG ANG PRE-SAVE HOOK — nagha-hash ng password
 // ============================================================
 UserLoginSchema.pre("save", async function (next) {
   if (!this.isModified("password")) return next();
@@ -93,13 +93,13 @@ UserLoginSchema.pre("save", async function (next) {
   this.password = await bcrypt.hash(this.password, 12);
   this.confirmPassword = undefined;
 
-  // ✅ I-update ang passwordChangedAt
+  //  I-update ang passwordChangedAt
   this.passwordChangedAt = Date.now() - 1000;
 
   next();
 });
 
-// ❌ TANGGALIN ANG PANGALAWANG HOOK (Guest condition) — buggy at wala naman sa enum
+//  TANGGALIN ANG PANGALAWANG HOOK (Guest condition) — buggy at wala naman sa enum
 
 // ============================================================
 // METHODS

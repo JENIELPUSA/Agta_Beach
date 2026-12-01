@@ -69,6 +69,26 @@ const computeTotalPrice = (unitPrice, expectedStay, bookingItemModel) => {
   return unitPrice;
 };
 
+// =====================================
+// ✅ HELPER: Parse & validate guest count (non-negative integer)
+//    Returns: { provided, valid, value }
+//    - provided: false kung undefined / null / ""
+//    - valid: false kung hindi valid na non-negative integer
+// =====================================
+const parseCount = (raw) => {
+  if (raw === undefined || raw === null || raw === "") {
+    return { provided: false, valid: true, value: 0 };
+  }
+
+  const num = Number(raw);
+
+  if (Number.isNaN(num) || num < 0 || !Number.isInteger(num)) {
+    return { provided: true, valid: false, value: 0 };
+  }
+
+  return { provided: true, valid: true, value: num };
+};
+
 exports.getMyBilling = AsyncErrorHandler(async (req, res, next) => {
   const userId = req.user?._id;
   const role = req.user?.role;
@@ -83,6 +103,8 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res, next) => {
 
   // =========================
   // AGGREGATE BOOKINGS - FULL PIPELINE
+  // (kasama na ang possibleTotalAdult / possibleTotalChildren
+  //  dahil buong document ang dala ng aggregate)
   // =========================
   const bookings = await ActionBooking.aggregate([
     // 1. Base match
@@ -369,9 +391,6 @@ exports.getMyBilling = AsyncErrorHandler(async (req, res, next) => {
 });
 
 
-// =====================================
-// GET ALL BOOKINGS
-// =====================================
 exports.getAllBookings = AsyncErrorHandler(async (req, res) => {
   try {
     const { dateFrom, dateTo, page = 1, limit = 10, search } = req.query;
@@ -1031,9 +1050,41 @@ exports.createBooking = AsyncErrorHandler(async (req, res) => {
       checkIn,
       checkOut,
       userId,
+      possibleTotalAdult,
+      possibleTotalChildren,
     } = req.body;
 
     const role = req.user.role;
+
+
+    console.log("req.body", req.body)
+
+    // =====================================
+    // ✅ 0. VALIDATE POSSIBLE GUEST COUNTS
+    // =====================================
+    const parsedPossibleAdult = parseCount(possibleTotalAdult);
+    if (!parsedPossibleAdult.valid) {
+      return res.status(400).json({
+        success: false,
+        message: "possibleTotalAdult must be a valid non-negative whole number",
+      });
+    }
+
+    const parsedPossibleChildren = parseCount(possibleTotalChildren);
+    if (!parsedPossibleChildren.valid) {
+      return res.status(400).json({
+        success: false,
+        message:
+          "possibleTotalChildren must be a valid non-negative whole number",
+      });
+    }
+
+    const finalPossibleTotalAdult = parsedPossibleAdult.value;
+    const finalPossibleTotalChildren = parsedPossibleChildren.value;
+
+    console.log(
+      `👥 Possible guests — Adult: ${finalPossibleTotalAdult}, Children: ${finalPossibleTotalChildren}`
+    );
 
     let guestUserId = null;
     let customerId = null;
@@ -1287,6 +1338,10 @@ exports.createBooking = AsyncErrorHandler(async (req, res) => {
       weekendPrice: req.body.weekendPrice,
       weekdaysBreakfastPrice: req.body.weekdaysBreakfastPrice,
       weekendBreakfastPrice: req.body.weekendBreakfastPrice,
+
+      // ✅ BAGO: Possible (expected) guests — nilalagay na agad sa pag-book
+      possibleTotalAdult: finalPossibleTotalAdult,
+      possibleTotalChildren: finalPossibleTotalChildren,
     });
 
     // =====================================
@@ -1521,6 +1576,11 @@ exports.createBooking = AsyncErrorHandler(async (req, res) => {
           unitPrice: req.body.unitPrice,
           isWeekend: req.body.isWeekend,
           totalPrice: req.body.totalPrice,
+
+          // ✅ BAGO
+          possibleTotalAdult: finalPossibleTotalAdult,
+          possibleTotalChildren: finalPossibleTotalChildren,
+
           message: shouldCreateUser
             ? "Walk-in customer and temporary account created"
             : "Walk-in customer created (no user account for rentals/services)",
@@ -1537,9 +1597,8 @@ exports.createBooking = AsyncErrorHandler(async (req, res) => {
     });
   }
 });
-// =====================================
-// GET SINGLE BOOKING
-// =====================================
+
+
 exports.getSingleBooking = AsyncErrorHandler(async (req, res) => {
   const booking = await ActionBooking.findById(req.params.id)
     .populate("customerId")
@@ -1559,9 +1618,7 @@ exports.getSingleBooking = AsyncErrorHandler(async (req, res) => {
 });
 
 
-// =====================================
-// UPDATE BOOKING STATUS
-// =====================================
+
 exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
   try {
     const {
@@ -1571,6 +1628,8 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
       checkOut,
       totalAdult,
       totalChild,
+      possibleTotalAdult,
+      possibleTotalChildren,
       expected_stay,
       actualNumberGuest,
     } = req.body;
@@ -1596,6 +1655,8 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
         checkOut,
         totalAdult,
         totalChild,
+        possibleTotalAdult,
+        possibleTotalChildren,
         expected_stay,
         actualNumberGuest,
       }).filter(
@@ -1641,8 +1702,43 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
     }
 
     // =========================
+    // ✅ VALIDATE POSSIBLE TOTAL ADULT
+    // =========================
+    if (updateData.possibleTotalAdult !== undefined) {
+      const parsed = parseCount(updateData.possibleTotalAdult);
+
+      if (!parsed.valid) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "possibleTotalAdult must be a valid non-negative whole number",
+        });
+      }
+
+      updateData.possibleTotalAdult = parsed.value;
+    }
+
+    // =========================
+    // ✅ VALIDATE POSSIBLE TOTAL CHILDREN
+    // =========================
+    if (updateData.possibleTotalChildren !== undefined) {
+      const parsed = parseCount(updateData.possibleTotalChildren);
+
+      if (!parsed.valid) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "possibleTotalChildren must be a valid non-negative whole number",
+        });
+      }
+
+      updateData.possibleTotalChildren = parsed.value;
+    }
+
+    // =========================
     // AUTO COMPUTE TOTAL GUEST
     // totalAdult + totalChild
+    // (possible values are NOT included)
     // =========================
     if (
       updateData.totalAdult !== undefined ||
@@ -2036,9 +2132,7 @@ exports.updateBookingStatus = AsyncErrorHandler(async (req, res) => {
 });
 
 
-// =====================================
-// DELETE BOOKING
-// =====================================
+
 exports.deleteBooking = AsyncErrorHandler(async (req, res) => {
   const booking = await ActionBooking.findById(req.params.id);
 
@@ -2057,9 +2151,7 @@ exports.deleteBooking = AsyncErrorHandler(async (req, res) => {
   });
 });
 
-// =====================================
-// GET MY ACCOMMODATION
-// =====================================
+
 exports.getMyAccomodation = AsyncErrorHandler(async (req, res, next) => {
   const linkId = req.user?.linkId;
   const role = req.user?.role;
@@ -2129,14 +2221,16 @@ exports.getMyAccomodation = AsyncErrorHandler(async (req, res, next) => {
         isWeekend: 1,
         totalPrice: 1,
 
+        // ✅ BAGO: Possible guests (expected sa pag-book)
+        possibleTotalAdult: 1,
+        possibleTotalChildren: 1,
+
         accommodationName: { $ifNull: ["$accommodation.name", "N/A"] },
       },
     },
 
     { $sort: { created_at: -1 } },
   ]);
-
-  console.log("RESULT COUNT:", bookings);
 
   res.status(200).json({
     success: true,

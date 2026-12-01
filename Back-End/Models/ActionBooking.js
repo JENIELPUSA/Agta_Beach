@@ -99,6 +99,17 @@ const ActionBookingSchema = new mongoose.Schema({
     default: 0,
     min: 0,
   },
+  possibleTotalAdult: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+
+  possibleTotalChildren: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
 
   bookingItemModel: {
     type: String,
